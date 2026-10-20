@@ -57,7 +57,7 @@ class MeshInputs:
     """Where a material's geometry inputs come from. attributes (our imports): the exporter's game-space attributes
     (Nw, Tw, Bw…, exact game normals and tangents). standard (any importer's meshes): split normals, MikkTSpace
     tangents from uv_maps[0], UV maps by name (game UV set i = uv_maps[i]) and a colour attribute (empty: the active
-    one), so armature deformation and edits carry through."""
+    one; None: the mesh has none, read as white as the game does), so armature deformation and edits carry through."""
 
     def __init__(self, standard=False, uv_maps=("UVMap",), color="", tangent=""):
         self.standard, self.uv_maps, self.color = standard, tuple(uv_maps), color
@@ -479,6 +479,8 @@ class MaterialBuilder:
             flipped = self.combine([self.component(uv, 0), self.math("SUBTRACT", Val.of(1.0), self.component(uv, 1))])
             return Val(4, flipped.sock, w=Val.of(1.0))
         if standard and name == "aColor":
+            if self.inputs.color is None:  # EEVEE reads a missing attribute as black
+                return Val.of(1.0, 1.0, 1.0, 1.0)
             node = self.new("ShaderNodeVertexColor")
             node.layer_name = self.inputs.color
             node.label = f"Vertex colour ({self.inputs.color or 'active'})"

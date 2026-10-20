@@ -132,6 +132,20 @@ Normals come from the meshes' (custom split) normals and tangents from Blender's
 matches the game's: Kuribo rebuilt this way (Z-up, scaled to 0.01, standard UV maps and colours) is within 1.23/255 of
 the studio, against 1.22 with our own import.
 
+The Odyssey Toolkit's tags are read too: `smo_source_material_name` (on a single-material mesh, or on its material)
+for the game material and `smo_source_archive` on the mesh for the archive. A mesh without the colour attribute gets
+a variant of the material reading white (EEVEE reads a missing attribute as black), when its program reads vertex
+colour. The importer's own meshes of the package's sky archive are hidden in favour of the package's sky.
+
+## In the Odyssey Toolkit
+
+The Toolkit vendors the material builder (`odyssey_toolkit/game_shaders`) and ships `smo-materials.exe`. Change the
+builder here, then copy it over with:
+
+```powershell
+python tools/sync_toolkit.py "D:\Code\Blender\Super Mario Odyssey Kingdom Importer"
+```
+
 ## Checking against Odyssey Particle Studio
 
 ```powershell

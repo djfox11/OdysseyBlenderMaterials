@@ -12,7 +12,6 @@ bilinear filtering done in nodes as in the material samplers.
 """
 
 import math
-from pathlib import Path
 
 import bpy
 
@@ -181,9 +180,8 @@ def _sky_tint(b, info, sky_images, position, empty, camera):
     """The stage cube in the view direction at the preset's sky mip, HDR-decoded: what fog tints its colour by."""
     fog = info["fog"]
     camera_position = [b.value(label, 0.0) for label in CAMERA_LABELS]
-    if camera is not None:
-        for socket, channel in zip(camera_position, ("LOC_X", "LOC_Y", "LOC_Z")):
-            _drive(socket.node.outputs[0], camera, channel)
+    for socket, channel in zip(camera_position, ("LOC_X", "LOC_Y", "LOC_Z")):
+        _drive(socket.node.outputs[0], camera, channel)  # with no camera yet, retarget_camera sets it later
     px, py, pz = b.split_xyz(position)
     d = [b.math("SUBTRACT", p, c) for p, c in zip((px, py, pz), camera_position)]
     length = b.math("SQRT", b.math("ADD", b.math("ADD", b.math("MULTIPLY", d[0], d[0]), b.math("MULTIPLY", d[1], d[1])), b.math("MULTIPLY", d[2], d[2])))
