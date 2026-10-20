@@ -277,7 +277,28 @@ public static class PackageExporter
             ["options"] = new JsonObject(TraceReport.NonDefaultOptions(program.Model, material).Select(o => KeyValuePair.Create(o.Name, (JsonNode?)o.Value))),
             ["samplers"] = samplers,
             ["uniforms"] = uniforms,
+            ["render"] = RenderInfos(material),
         };
+    }
+
+    // Render infos the Blender builder reads: how a translucent material blends (forward_xlu for cRenderType 3,
+    // deferred_xlu for the deferred decals of cRenderType 1, or a custom blend) and which faces it draws.
+    private static readonly string[] BlendRenderInfos =
+    [
+        "forward_xlu", "deferred_xlu", "display_face", "enable_color_blend_custom", "color_blend_rgb_op", "color_blend_rgb_src_func",
+        "color_blend_rgb_dst_func",
+    ];
+
+    private static JsonObject RenderInfos(Material material)
+    {
+        var infos = new JsonObject();
+        foreach (string name in BlendRenderInfos)
+        {
+            if (material.RenderInfos.TryGetValue(name, out var info) && info.Type == RenderInfoType.String
+                && info.GetValueStrings().FirstOrDefault() is { } value)
+                infos[name] = value;
+        }
+        return infos;
     }
 
     /// <summary>A program's graph: its nodes, the channels and discard conditions among them, and notes.</summary>

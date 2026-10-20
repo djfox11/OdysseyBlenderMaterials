@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>smo-materials</AssemblyName>
-    <Version>0.6.0</Version>
+    <Version>0.6.2</Version>
     <Description>Builds SMO material and lighting packages for the Blender extension from a romfs dump (the tool other add-ons ship).</Description>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <!-- dotnet publish -c Release: one self-contained exe, the Cafe Shader Studio resources inside it. -->

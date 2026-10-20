@@ -886,6 +886,33 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
     return group, builder.parameters
 
 
+# Forward translucent blend modes (forward_xlu) as the builder draws them.
+FORWARD_BLEND = {"Opa": "opaque", "Blend": "blend", "Add": "add", "Mul": "multiply"}
+
+
+def blend_mode(material):
+    """How a material's light buffer reaches the scene, from its render infos: "opaque", "blend" (by its alpha), "add"
+    (scaled by its alpha) or "multiply"; and whether the deferred sun lights it. cRenderType 0 is drawn deferred (lit);
+    3, and cloud layers, forward with forward_xlu (unlit, after the deferred pass); 1 is a decal blended into the
+    G-buffer and light buffer with deferred_xlu (lit when it blends the base colour: Bc...). LbufAdd and LbufMul add
+    light (god rays and light patches are light on black); BcMul and FootPrint darken. Packages without render infos
+    blend every translucent material by alpha, as the studio draws them."""
+    render = material.get("render", {})
+    render_type = material.get("options", {}).get("cRenderType", "0")
+    if material.get("shaderArchive") == "alRenderCloudLayer" or render_type == "3":
+        if render.get("enable_color_blend_custom") == "true":
+            return ("add" if render.get("color_blend_rgb_dst_func") == "one" else "blend"), False
+        return FORWARD_BLEND.get(render.get("forward_xlu", "Blend"), "blend"), False
+    if render_type == "1":
+        mode = render.get("deferred_xlu", "BcNrmLbuf")
+        if "Add" in mode or mode.startswith("LbufMul"):
+            return "add", mode.startswith("Bc")
+        if mode in ("BcMul", "FootPrint"):
+            return "multiply", False
+        return "blend", mode.startswith("Bc")
+    return "opaque", True
+
+
 def build_material(name, package, program, material, base_dir, report, lighting_empty=None, role="actor", inputs=None):
     """A Blender material showing the light buffer as the studio's Cafe Shader Studio view does: the material's group
     (its parameters editable on the group node), an Emission of its light buffer, the alpha test, and one AOV per
@@ -915,9 +942,12 @@ def build_material(name, package, program, material, base_dir, report, lighting_
     # buffer as the game's deferred pass does. Translucent ones are drawn after it.
     info = package.get("lightingInfo")
     # Sky shaders (skies, and cloud layers placed as objects) draw outside the G-buffer: no sun, no fog.
-    sky_shader = role == "sky" or material.get("shaderArchive") == "alRenderSky"
-    opaque = not sky_shader and material.get("options", {}).get("cRenderType", "0") == "0"
-    if info and opaque and light is not None and {"Base Color", "Normal"} <= set(node.outputs.keys()):
+    archive = material.get("shaderArchive")
+    sky_shader = role == "sky" or archive in ("alRenderSky", "alRenderCloudLayer")
+    mode, lit = blend_mode(material)
+    lit = lit and not sky_shader
+    deferred_opaque = lit and mode == "opaque"
+    if info and lit and light is not None and {"Base Color", "Normal"} <= set(node.outputs.keys()):
         sun = nodes.new("ShaderNodeGroup")
         sun.node_tree = groups.deferred_sun()
         sun.label = "Deferred sun"
@@ -944,7 +974,7 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         light = add.outputs[0]
         emission.location = (750, 100)
         out.location = (1150, 0)
-    if info and opaque:
+    if info and deferred_opaque:
         # Fog (over opaque pixels, as the game's fog pass) and the HDR compose (over everything, after translucent
         # surfaces blend in) run once per frame in the compositor (compositor.py); this marks where fog applies.
         mask = nodes.new("ShaderNodeOutputAOV")
@@ -960,6 +990,12 @@ def build_material(name, package, program, material, base_dir, report, lighting_
     if light is not None:
         links.new(light, emission.inputs["Color"])
 
+    if mode != "opaque" and light is not None:
+        shader = _blend(mat, nodes, links, mode, shader, light, emission, node.outputs.get("Light Alpha"))
+        # Translucent surfaces show the faces the game draws: back faces culled where display_face says "front"
+        # (cloud layers have no display_face, and are drawn from both sides).
+        mat.use_backface_culling = material.get("render", {}).get("display_face") == "front"
+
     if "Discard" in node.outputs:
         alpha = nodes.new("ShaderNodeMath")
         alpha.operation = "SUBTRACT"
@@ -974,7 +1010,7 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         links.new(transparent.outputs[0], mix.inputs[1])
         links.new(shader, mix.inputs[2])
         shader = mix.outputs[0]
-        if hasattr(mat, "surface_render_method"):
+        if hasattr(mat, "surface_render_method") and mode == "opaque":
             mat.surface_render_method = "DITHERED"
     links.new(shader, out.inputs["Surface"])
 
@@ -987,3 +1023,59 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         aov.location = (800, -200 - row * 120)
         links.new(node.outputs[labels[channel]], aov.inputs["Color" if aov_type == "COLOR" else "Value"])
     return mat
+
+
+def _blend(mat, nodes, links, mode, shader, light, emission, alpha):
+    """The shader for a blended material (blend_mode): over the scene by alpha, added to it scaled by alpha, or
+    multiplying it (by the light buffer, faded to white by alpha). Blender's blended transparency gives the game's
+    blend equations: a transparent BSDF passes what is behind."""
+    if alpha is not None:
+        clamp = nodes.new("ShaderNodeClamp")
+        clamp.label = "Light alpha"
+        clamp.location = (400, -400)
+        links.new(alpha, clamp.inputs["Value"])
+        alpha = clamp.outputs[0]
+    clear = nodes.new("ShaderNodeBsdfTransparent")
+    clear.location = (400, -550)
+    if mode == "blend":
+        if alpha is None:
+            return shader
+        mix = nodes.new("ShaderNodeMixShader")
+        mix.label = "Blend by light alpha"
+        mix.location = (600, -300)
+        links.new(alpha, mix.inputs[0])
+        links.new(clear.outputs[0], mix.inputs[1])
+        links.new(shader, mix.inputs[2])
+        shader = mix.outputs[0]
+    elif mode == "add":
+        if alpha is not None:
+            links.new(alpha, emission.inputs["Strength"])
+        add = nodes.new("ShaderNodeAddShader")
+        add.label = "Add light (scaled by light alpha)"
+        add.location = (600, -300)
+        links.new(clear.outputs[0], add.inputs[0])
+        links.new(shader, add.inputs[1])
+        shader = add.outputs[0]
+    else:  # multiply: what is behind times mix(1, light, alpha)
+        offset = nodes.new("ShaderNodeVectorMath")
+        offset.operation = "SUBTRACT"
+        offset.location = (200, -650)
+        links.new(light, offset.inputs[0])
+        offset.inputs[1].default_value = (1.0, 1.0, 1.0)
+        tint = nodes.new("ShaderNodeVectorMath")
+        tint.operation = "MULTIPLY_ADD"
+        tint.label = "Multiply by light (faded by alpha)"
+        tint.location = (400, -650)
+        links.new(offset.outputs[0], tint.inputs[0])
+        if alpha is not None:
+            links.new(alpha, tint.inputs[1])
+        else:
+            tint.inputs[1].default_value = (1.0, 1.0, 1.0)
+        tint.inputs[2].default_value = (1.0, 1.0, 1.0)
+        links.new(tint.outputs[0], clear.inputs["Color"])
+        shader = clear.outputs[0]
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED"
+    else:
+        mat.blend_method = "BLEND"
+    return shader

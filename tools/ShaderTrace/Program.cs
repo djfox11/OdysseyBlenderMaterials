@@ -5,8 +5,8 @@ using OdysseyParticleStudio.Formats;
 using OdysseyParticleStudio.Smo;
 using OdysseyParticleStudio.Smo.Actors;
 
-// ShaderTrace <romfs> <ObjectData archive> <material> [--vertex] [--inline N] [--raw] [--out file]
-//   Traces the material's alRenderMaterial program: each fragment output as an expression over named textures, cMat
+// ShaderTrace <romfs> <ObjectData archive> <material> [--vertex] [--inline N] [--raw] [--out file] [--archive <shader archive>]
+//   Traces the material's alRenderMaterial program (or the named shader archive's, e.g. alRenderCloudLayer): each fragment output as an expression over named textures, cMat
 //   uniforms and vertex attributes, with the material's options and uniform values.
 // ShaderTrace <romfs> --all <outdir>
 //   Traces every distinct program ObjectData's materials use into <outdir>/<program>.txt, plus index.tsv (program,
@@ -24,7 +24,7 @@ if (args.Length < 3)
 var romFs = GameRomFs.TryOpen(args[0], out var error) ?? throw new InvalidOperationException(error);
 if (args[1] == "--agl")
     return WriteAgl(args[2], args[3], args[4], args.Skip(5).Select(a => a.Split('=', 2)).ToDictionary(p => p[0], p => p[1]));
-var archive = MaterialShaderArchive.Load(romFs);
+var archive = MaterialShaderArchive.Load(romFs, Option("--archive") ?? "alRenderMaterial");
 int inline = Option("--inline") is { } n ? int.Parse(n, CultureInfo.InvariantCulture) : 40;
 
 if (args[1] == "--all")
@@ -137,8 +137,9 @@ int WriteAgl(string archiveName, string programName, string outDir, Dictionary<s
     return 0;
 }
 
-static IEnumerable<(Material Material, int SkinCount)> Materials(string archivePath)
+IEnumerable<(Material Material, int SkinCount)> Materials(string archivePath)
 {
+    string shaderArchiveName = Option("--archive") ?? "alRenderMaterial";
     SarcArchive sarc;
     try { sarc = SarcArchive.Open(archivePath); } catch (IOException) { yield break; }
     foreach (var entry in sarc.Entries.Where(e => e.Name.EndsWith(".bfres", StringComparison.Ordinal)))
@@ -150,7 +151,8 @@ static IEnumerable<(Material Material, int SkinCount)> Materials(string archiveP
             foreach (var shape in model.Shapes.Values)
             {
                 var material = model.Materials[shape.MaterialIndex];
-                if (material.ShaderAssign?.ShaderArchiveName == "alRenderMaterial" && seen.Add((material, shape.VertexSkinCount)))
+                if (material.ShaderAssign?.ShaderArchiveName is { } shaderArchive && shaderArchive == shaderArchiveName
+                    && seen.Add((material, shape.VertexSkinCount)))
                     yield return (material, shape.VertexSkinCount);
             }
         }

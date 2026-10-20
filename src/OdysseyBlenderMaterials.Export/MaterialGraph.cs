@@ -7,7 +7,8 @@ namespace OdysseyBlenderMaterials.Export;
 /// A traced material program as data for the Blender node generator: the expression DAG (each node with its component
 /// count), and the channels the generator wires up:
 /// <list type="bullet">
-/// <item><c>lightBuf</c>: what the material writes to the light buffer (image-based light, emission, forward terms)</item>
+/// <item><c>lightBuf</c>: what the material writes to the light buffer (image-based light, emission, forward terms), and
+/// <c>lightAlpha</c> its alpha (what translucent materials blend by). alRenderCloudLayer writes the same as oColor.</item>
 /// <item><c>baseColor</c>, <c>normal</c> (world space, before octahedral encoding), and <c>roughness</c>/<c>metalness</c>
 /// recovered from the G-buffer's 4-bit packing, quantised as the deferred pass reads them</item>
 /// <item><c>discard</c>: conditions under which the pixel is discarded (alpha test)</item>
@@ -38,6 +39,13 @@ public static class MaterialGraph
             values["lightBuf"] = light;
         if (outputs.TryGetValue("oLightBuf.w", out var lightAlpha))
             values["lightAlpha"] = lightAlpha;
+        // alRenderCloudLayer draws straight to the colour target: its colour is lit already, blended by its alpha.
+        if (!values.ContainsKey("lightBuf") && Vector("oColor") is { } color)
+        {
+            values["lightBuf"] = color;
+            if (outputs.TryGetValue("oColor.w", out var colorAlpha))
+                values["lightAlpha"] = colorAlpha;
+        }
         if (Vector("oBaseColor") is { } baseColor)
             values["baseColor"] = baseColor;
         if (outputs.TryGetValue("oBaseColor.w", out var packed))

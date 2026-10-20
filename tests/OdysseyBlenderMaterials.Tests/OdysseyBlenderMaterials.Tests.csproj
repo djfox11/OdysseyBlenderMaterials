@@ -6,5 +6,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\OdysseyBlenderMaterials.Trace\OdysseyBlenderMaterials.Trace.csproj" />
+    <ProjectReference Include="..\..\src\OdysseyBlenderMaterials.Export\OdysseyBlenderMaterials.Export.csproj" />
   </ItemGroup>
 </Project>
