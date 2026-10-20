@@ -6,6 +6,7 @@ using OdysseyBlenderMaterials.Trace;
 using OdysseyParticleStudio.Smo;
 using OdysseyParticleStudio.Smo.Actors;
 using OdysseyParticleStudio.Smo.Graphics;
+using OdysseyParticleStudio.Vfx;
 
 namespace OdysseyBlenderMaterials.Export;
 
@@ -68,21 +69,39 @@ public static class PackageExporter
         }
         var engine = EngineUniforms(camera, baked?.LightToward);
 
-        var archive = MaterialShaderArchive.Load(romFs);
+        var shaders = ShaderArchives(romFs);
         var textures = new JsonObject();
         var exportedTextures = new Dictionary<string, ExportedTexture>(StringComparer.Ordinal);
+        string WriteTexture(TextureEntry entry)
+        {
+            if (!exportedTextures.ContainsKey(entry.Name))
+            {
+                try
+                {
+                    var file = exportedTextures[entry.Name] = TextureExport.Write(entry, Path.Combine(root, "textures"), "textures");
+                    textures[entry.Name] = new JsonObject { ["file"] = file.File, ["colorSpace"] = file.ColorSpace, ["width"] = file.Width, ["height"] = file.Height };
+                }
+                catch (NotSupportedException ex)
+                {
+                    // Left out of the texture table: the material samples white there, as the studio does.
+                    exportedTextures[entry.Name] = new ExportedTexture(entry.Name, "", 0, 0, "");
+                    log.WriteLine($"  texture {entry.Name}: {ex.Message} (sampled as white)");
+                }
+            }
+            return entry.Name;
+        }
         var materials = new JsonObject();
         var programs = new JsonObject();
         var meshList = new JsonArray();
 
         using var binary = new BinaryWriter(File.Create(Path.Combine(root, "mesh.bin")));
-        void ExportMeshes(IEnumerable<PosedMesh> posed, MaterialShaderArchive shaders, string role)
+        void ExportMeshes(IEnumerable<PosedMesh> posed, string role)
         {
             foreach (var mesh in posed)
             {
                 string key = $"{mesh.Owner.ArchiveName}/{mesh.Material.Name}/{mesh.SkinCount}";
                 if (!materials.ContainsKey(key))
-                    materials[key] = ExportMaterial(mesh, shaders, engine, root, textures, exportedTextures, programs, log);
+                    materials[key] = ExportMaterial(mesh, shaders, engine, WriteTexture, programs, log);
 
                 var attributes = new JsonObject();
                 foreach (var (name, (components, values)) in mesh.Attributes)
@@ -106,7 +125,7 @@ public static class PackageExporter
                 });
             }
         }
-        ExportMeshes(meshes, archive, "actor");
+        ExportMeshes(meshes, "actor");
 
         // The preset's sky, drawn by the studio behind everything with its alRenderSky programs (no deferred light or
         // fog; the compose applies).
@@ -114,7 +133,7 @@ public static class PackageExporter
         {
             var sky = ActorLoader.Load(romFs, EffectDatabase.Empty, skyArchive);
             var skyMeshes = MeshExport.Pose(sky, MeshExport.DefaultAction(sky), 0);
-            ExportMeshes(skyMeshes, MaterialShaderArchive.Load(romFs, "alRenderSky"), "sky");
+            ExportMeshes(skyMeshes, "sky");
             log.WriteLine($"  sky {skyName}: {skyMeshes.Count} meshes");
         }
 
@@ -144,10 +163,14 @@ public static class PackageExporter
     /// A material: its program (whose graph is written once to <paramref name="programs"/>, shared by every material
     /// using it), its samplers' textures and its cMat values, which the graph reads as named inputs.
     /// </summary>
-    private static JsonObject ExportMaterial(PosedMesh mesh, MaterialShaderArchive archive, Dictionary<string, float[]> engine, string root,
-        JsonObject textures, Dictionary<string, ExportedTexture> exported, JsonObject programs, TextWriter log)
+    /// <param name="texture">Exports a texture the material samples (once per texture) and returns the name the package's
+    /// texture table has it under.</param>
+    /// <param name="shaders">The shader archive a material names (alRenderMaterial, alRenderSky, …): see <see cref="ShaderArchives"/>.</param>
+    public static JsonObject ExportMaterial(PosedMesh mesh, Func<string, MaterialShaderArchive> shaders, Dictionary<string, float[]> engine,
+        Func<TextureEntry, string> texture, JsonObject programs, TextWriter log)
     {
         var material = mesh.Material;
+        var archive = shaders(material.ShaderAssign?.ShaderArchiveName ?? "alRenderMaterial");
         var program = archive.Find(material, mesh.SkinCount)
                       ?? throw new InvalidDataException($"{material.Name}: no {archive.Name} program");
         var trace = MaterialTrace.Trace(program.Model, program.Index, material);
@@ -162,15 +185,11 @@ public static class PackageExporter
             symbols[described] = binding.Symbol;
             if (binding.MaterialSampler != null && binding.Texture != null && mesh.Owner.Model.FindTexture(binding.Texture) is { } entry)
             {
-                if (!exported.TryGetValue(entry.Name, out var file))
-                {
-                    file = exported[entry.Name] = TextureExport.Write(entry, Path.Combine(root, "textures"), "textures");
-                    textures[entry.Name] = new JsonObject { ["file"] = file.File, ["colorSpace"] = file.ColorSpace, ["width"] = file.Width, ["height"] = file.Height };
-                }
+                string name = texture(entry);
                 var sampler = material.Samplers[binding.MaterialSampler].TexSampler;
                 samplers[binding.Symbol] = new JsonObject
                 {
-                    ["texture"] = entry.Name,
+                    ["texture"] = name,
                     ["wrap"] = new JsonArray(Wrap(sampler.ClampX.ToString()), Wrap(sampler.ClampY.ToString())),
                 };
             }
@@ -197,6 +216,7 @@ public static class PackageExporter
             ["archive"] = mesh.Owner.ArchiveName,
             ["category"] = mesh.Owner.MaterialCategory,
             ["program"] = programKey,
+            ["shaderArchive"] = archive.Name,
             ["options"] = new JsonObject(TraceReport.NonDefaultOptions(program.Model, material).Select(o => KeyValuePair.Create(o.Name, (JsonNode?)o.Value))),
             ["samplers"] = samplers,
             ["uniforms"] = uniforms,
@@ -216,7 +236,8 @@ public static class PackageExporter
         {
             if (leaf.StartsWith("cMat.", StringComparison.Ordinal) || leaf.StartsWith("sampler:", StringComparison.Ordinal) || IsVertexInput(leaf))
                 continue;
-            if (!engine.ContainsKey(leaf))
+            // A matrix (mulDir/mulPoint) has its rows as values: leaf[0], leaf[1], ...
+            if (!engine.ContainsKey(leaf) && !engine.ContainsKey(leaf + "[0]"))
                 missing.Add(leaf);
         }
 
@@ -235,9 +256,18 @@ public static class PackageExporter
         };
     }
 
+    /// <summary>Loads shader archives by name on first use (ShaderData/&lt;name&gt;.szs): models' materials mostly name
+    /// alRenderMaterial, skies and cloud layers alRenderSky.</summary>
+    public static Func<string, MaterialShaderArchive> ShaderArchives(GameRomFs romFs)
+    {
+        var loaded = new Dictionary<string, MaterialShaderArchive>(StringComparer.Ordinal);
+        return name => loaded.TryGetValue(name, out var archive) ? archive : loaded[name] = MaterialShaderArchive.Load(romFs, name);
+    }
+
     // Inputs Blender supplies itself: geometry, and the camera matrices of mulDir/mulPoint.
     private static bool IsVertexInput(string leaf) =>
-        leaf is "aTexCoord0" or "aTexCoord1" or "aColor" or "linearDepth" or "Pc" or "view" or "invView" or "projView"
+        leaf is "aTexCoord0" or "aTexCoord1" or "aTexCoord2" or "aColor" or "aPosition" or "aTangent1" or "gl_FrontFacing"
+            or "linearDepth" or "Pc" or "view" or "invView" or "projView"
         || (leaf.EndsWith("_n", StringComparison.Ordinal) ? leaf[..^2] : leaf) is "Nw" or "Tw" or "Bw" or "Pw" or "Pv" or "Nv" or "Tv" or "Bv";
 
     private static string Wrap(string clamp) =>
@@ -362,7 +392,7 @@ public static class PackageExporter
     /// Values of the engine's uniform rows as leaf names (cMdlEnvView, cHdrTranslate, cModelAdditionalInfo), computed as the
     /// studio does for the camera with CSS lighting.
     /// </summary>
-    private static Dictionary<string, float[]> EngineUniforms(PackageCamera camera, Vector3? lightToward)
+    public static Dictionary<string, float[]> EngineUniforms(PackageCamera camera, Vector3? lightToward)
     {
         var values = new Dictionary<string, float[]>(StringComparer.Ordinal);
         var envView = MaterialUniforms.EnvView(camera.View, camera.Projection, lightToward, camera.Near, camera.Far, new Vector2(camera.Width, camera.Height));
@@ -373,6 +403,13 @@ public static class PackageExporter
         var additional = MaterialUniforms.AdditionalInfo();
         for (int row = 0; row * 4 + 4 <= additional.Length; row++)
             values[$"addInfo[{row}]"] = additional[(row * 4)..(row * 4 + 4)];
+        // Per-shape rows (the bone's world matrix, then the skin count) are per mesh; the identity of an unskinned part
+        // at the origin stands in. cStaticDepthShadow is zero, as the studio binds it.
+        var shape = MaterialUniforms.Shape(Matrix4x4.Identity, 0);
+        for (int row = 0; row < 4; row++)
+            values[$"shape[{row}]"] = shape[(row * 4)..(row * 4 + 4)];
+        for (int row = 0; row < 14; row++)
+            values[$"StaticDepthShadow[{row}]"] = [0, 0, 0, 0];
         return values;
 
         static float[] Row(byte[] bytes, int row) => Enumerable.Range(0, 4).Select(i => BitConverter.ToSingle(bytes, row * 16 + i * 4)).ToArray();

@@ -367,6 +367,75 @@ Still open:
 - Height fog uses object-space height, so it doesn't follow a tilted actor.
 - Displacement and animation.
 
+### Before the Toolkit (decided 2026-10-20, stage map models in scope)
+
+1. ✅ **Model sweep** (below).
+2. **Stage-scale performance:** compile time, and the texture budget per material (see the sweep's findings).
+3. **Materials separate from our meshes:** a material and lighting cache, and an input adapter reading standard Blender
+   data (UVs, colour attributes, split normals, deformed normals and tangents); the game's tangents vs MikkTSpace.
+4. **Translucency:** fog and compose for the whole frame.
+5. **Packaging:** a self-contained exe, an OpenGL 4.5 check, a versioned cache, and a licence audit (the Toolkit is
+   GPL-2.0-or-later).
+6. The Toolkit adapter, when the user says go.
+
+### Model sweep (2026-10-20)
+
+`tools/ModelSweep` (shards; `tools/sweep_report.py` merges them into `out/sweep/report.md`) runs every ObjectData archive
+through the export path without writing packages: load, default pose, program lookup and trace, every texture decoded.
+`tools/blender/sweep.py` builds each unique program's material once, with a stage package's lighting, renders it
+(timing the EEVEE compile), and flags shaders that failed to compile (EEVEE renders them magenta).
+
+**Coverage:** 3,637 archives (2,934 with models, actors and stage map parts alike), 16,265 meshes, 12,135 materials,
+2,720 programs (alRenderMaterial and alRenderSky). After the fixes:
+- No archive or material fails to export.
+- One texture can't be decoded: `HintPhoto_alb.0`, ASTC, sampled as white.
+- Every program builds in Blender and compiles, including under Cap Kingdom's lighting, the heaviest (fog tinted by
+  the 9-mip sky cube).
+
+**Found and fixed:**
+- **NaN constants:** the trace folded `0 × inversesqrt(0)` (a zero varying normalised, program 14660) to NaN, which
+  JSON can't hold, so the package write failed. Constants are no longer folded into non-finite values; Blender's
+  safe math gives 0 there.
+- **Sky shaders in ObjectData** (278 materials: cloud layers and sky models): materials now use the shader archive
+  they name. In Blender, sky shaders skip the sun and fog.
+- **`gl_FrontFacing`** (136 programs, double-sided materials): it was read as 0, i.e. every face back-facing. It now
+  comes from Geometry › Backfacing. Their `floatBitsToInt(x) <= 0` sign test is rewritten as `x <= 0`.
+- **Raw vertex inputs** (`aPosition`, `aTexCoord2`, `aTangent1`) are exported as attributes. The clip-space position
+  `Pc` and `mulDir`/`mulPoint` with `projView` use the package camera's projection. `mulDir` with engine matrices of
+  known values (`addInfo`, `shape`) is evaluated numerically.
+- **Engine rows:** `shape` (identity, as for unskinned parts at the origin) and `StaticDepthShadow` (zero, as the
+  studio binds it).
+- **Missing vertex colour** is white, as the studio binds it (it was black).
+- **A texture the exporter can't decode** is left out and sampled as white.
+
+**Still read as 0:**
+- `LightEnv` (59 programs): the studio doesn't bind it for materials either. The game's values are known
+  (`DeferredShading.LightEnv`).
+- About 10 programs with varyings that aren't traced (displacement and similar).
+- 2 programs with integer bit tricks (`~`, `&`, `intBitsToFloat`).
+
+**Light categories used:** Default 7,068 materials; Obj 1,747; Player 1,304; Special_1–5 1,539; Cloud 152;
+HighlightObj 107; MiddleView 100; Water 62; MarioMetal 43; MoonStone 13. The bake covers whichever categories a
+package's meshes use. Translucent materials: 1,307.
+
+**Stage scale (input to step 2):**
+- **Material group size:** median 173 nodes, p95 272.
+- **First compile per program:** median about 3.5 s with City lighting, 5.4 s with Cap Kingdom's (8 Blender processes
+  compiling at once). Repeat runs are much faster, because the NVIDIA driver caches compiled shaders on disk.
+- **Unique programs per world** (archives named `<World>WorldHome…`): City 235, Sea 127, Peach 98, Sky 90, Sand 82,
+  Forest 78, Cap 69. A first-time import of a whole stage is minutes of compiling.
+- **What dominates:** the light-cube sampler (6 mip images, 24 fetches for node-side bilinear). For one common
+  program: 1.19 s with it vs 0.43 s with the rest of the stage chain and no cube.
+- **Texture budget:** EEVEE fails a material at about 29 distinct images (32 GPU samplers, some reserved). The stage
+  chain takes 18 under Cap Kingdom's lighting (light cube 6, sphere 2, LUT 1, sky cube 9). No program exceeded it,
+  but the margin is small.
+- **Next:** a mip atlas per cube or sphere and sampling only the two mips the LOD selects. That gives 1 image instead
+  of 6 or 9, and 8 fetches instead of 24.
+
+Map parts can't be compared with the studio (its actor view only lists actors with effect tables), so they're checked
+by import and render (CapWorldHomeGround000, CityWorldHomeFence001, SeaWorldHomeSeaLine001, WorldWarpHole,
+CloudStormB). The three Kuribo references are unchanged by the fixes.
+
 ## 8. Blender limitations
 
 - No explicit-LOD sampling, so roughness mips are separate images.

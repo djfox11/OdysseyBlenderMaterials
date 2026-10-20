@@ -362,6 +362,20 @@ class MaterialBuilder:
         self.feed(node.inputs[0], self.vector_part(val))
         return Val(3, node.outputs[0])
 
+    def project(self, view, point):
+        """A view-space position (point) or direction through the package camera's projection (row vectors, v · P; a
+        direction leaves out the translation row): clip space, w included."""
+        p = self.package["camera"]["projection"]
+        rows = [p[0:4], p[4:8], p[8:12], p[12:16]]
+        parts = []
+        for column in range(4):
+            total = Val.of(rows[3][column] if point else 0.0)
+            for i in range(3):
+                if rows[i][column] != 0:
+                    total = self.math("ADD", total, self.math("MULTIPLY", self.component(view, i), Val.of(rows[i][column])))
+            parts.append(total)
+        return Val(4, self.combine(parts[:3]).sock, w=parts[3])
+
     def leaf(self, name, width):
         if name in self.leaf_cache:
             return self.leaf_cache[name]
@@ -384,12 +398,20 @@ class MaterialBuilder:
             depth_row = self.package["uniforms"].get("envView[22]", [0.1, 10000.0, 9999.9, 1 / 9999.9])
             minus_z = self.math("MULTIPLY", self.component(self.leaf("Pv", 3), 2), Val.of(-1.0))
             return self.math("MULTIPLY", self.math("SUBTRACT", minus_z, Val.of(depth_row[0])), Val.of(depth_row[3]))
-        if name in ("aTexCoord0", "aTexCoord1"):
+        if name in ("aTexCoord0", "aTexCoord1", "aTexCoord2", "aPosition"):
             return Val(4, self.attribute(name).outputs["Vector"], w=Val.of(1.0))
+        if name == "aTangent1":
+            node = self.attribute(name)
+            return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
+        if name == "gl_FrontFacing":
+            geometry = self.new("ShaderNodeNewGeometry")
+            return self.math("SUBTRACT", Val.of(1.0), Val(1, geometry.outputs["Backfacing"]))
+        if name == "Pc":
+            return self.project(self.leaf("Pv", 3), point=True)
         if name == "aColor":
             node = self.attribute(name)
             return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
-        if name in ("view", "invView", "projView"):
+        if name in ("view", "invView", "projView") or f"{name}[0]" in self.package["uniforms"]:
             return Val.of(0.0)  # matrix names: mulDir/mulPoint read them from the node, not as values
         if name.startswith("cMat."):
             return self.parameter(name, width)
@@ -491,7 +513,10 @@ class MaterialBuilder:
             if engine != "white":
                 self.warn(f"engine sampler {symbol} ({engine}) not supported; white")
             return Val.of(1.0, 1.0, 1.0, 1.0)
-        texture = self.package["textures"][sampler["texture"]]
+        texture = self.package["textures"].get(sampler["texture"])
+        if texture is None:  # not exported (a format the exporter can't decode): the studio's fallback is white
+            self.warn(f"{symbol}: texture {sampler['texture']} not in the package; white")
+            return Val.of(1.0, 1.0, 1.0, 1.0)
         wrap = sampler.get("wrap", ["repeat", "repeat"])
         return self.texture(self.image(texture["file"], texture["colorSpace"]), args[0], wrap, f"{symbol}: {sampler['texture']}")
 
@@ -668,6 +693,18 @@ class MaterialBuilder:
             matrix = self.program["nodes"][node["a"][0]]["n"]
             if matrix in ("view", "invView"):
                 return self.transform(args[1], to_camera=matrix == "view", point=f == "mulPoint")
+            if matrix == "projView":
+                view = self.transform(args[1], to_camera=True, point=f == "mulPoint")
+                return self.project(view, point=f == "mulPoint")
+            rows = [self.package["uniforms"].get(f"{matrix}[{r}]") for r in range(3)]
+            if all(rows):
+                # An engine matrix with known values (addInfo, shape): row r · v (+ w for a point).
+                vector = self.vector_part(args[1])
+                parts = []
+                for row in rows:
+                    value = self.vmath("DOT_PRODUCT", vector, Val.of(*row[:3]), output=1)
+                    parts.append(self.math("ADD", value, Val.of(row[3])) if f == "mulPoint" else value)
+                return self.combine(parts)
             self.warn(f"{f}({matrix}) not supported")
             return Val.of(0.0, 0.0, 0.0)
         if f == "mix":
@@ -780,7 +817,9 @@ def build_material(name, package, program, material, base_dir, report, lighting_
     # Stage lighting: opaque materials (cRenderType 0) also get the deferred directional light, added to the light
     # buffer as the game's deferred pass does. Translucent ones are drawn after it.
     info = package.get("lightingInfo")
-    opaque = role == "actor" and material.get("options", {}).get("cRenderType", "0") == "0"
+    # Sky shaders (skies, and cloud layers placed as objects) draw outside the G-buffer: no sun, no fog.
+    sky_shader = role == "sky" or material.get("shaderArchive") == "alRenderSky"
+    opaque = not sky_shader and material.get("options", {}).get("cRenderType", "0") == "0"
     if info and opaque and light is not None and {"Base Color", "Normal"} <= set(node.outputs.keys()):
         sun = nodes.new("ShaderNodeGroup")
         sun.node_tree = groups.deferred_sun()

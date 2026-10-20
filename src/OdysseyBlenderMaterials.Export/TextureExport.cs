@@ -17,6 +17,19 @@ public static class TextureExport
 {
     public static ExportedTexture Write(TextureEntry entry, string directory, string relativeDirectory)
     {
+        var (texture, mapped) = Decode(entry);
+        string path = Path.Combine(directory, Path.GetFileName(texture.File));
+        if (texture.File.EndsWith(".png", StringComparison.Ordinal))
+            ImageFiles.WritePng(path, texture.Width, texture.Height, mapped.Select(v => (byte)Math.Clamp(MathF.Round(v * 255), 0, 255)).ToArray());
+        else
+            ImageFiles.WriteExr(path, texture.Width, texture.Height, mapped);
+        return texture with { File = relativeDirectory + "/" + texture.File };
+    }
+
+    /// <summary>Decodes a texture as <see cref="Write"/> would, without writing it: the description (File is the file
+    /// name it would get) and the mapped RGBA texels.</summary>
+    public static (ExportedTexture Texture, float[] Texels) Decode(TextureEntry entry)
+    {
         var decoded = TextureDecoder.Decode(entry);
         var surface = decoded.GetSurface(0, decoded.FirstMip);
         var format = decoded.Format;
@@ -27,13 +40,7 @@ public static class TextureExport
         bool exact8Bit = !format.IsSigned && !format.IsFloat && format.Kind is TexelKind.R8 or TexelKind.RG8 or TexelKind.RGBA8
             or TexelKind.BGRA8 or TexelKind.BC1 or TexelKind.BC2 or TexelKind.BC3 or TexelKind.BC7;
         string fileName = Sanitise(entry.Name) + (exact8Bit ? ".png" : ".exr");
-        string path = Path.Combine(directory, fileName);
-        if (exact8Bit)
-            ImageFiles.WritePng(path, width, height, mapped.Select(v => (byte)Math.Clamp(MathF.Round(v * 255), 0, 255)).ToArray());
-        else
-            ImageFiles.WriteExr(path, width, height, mapped);
-        return new ExportedTexture(entry.Name, relativeDirectory + "/" + fileName, width, height,
-            format.IsSrgb && exact8Bit ? "sRGB" : "Non-Color");
+        return (new ExportedTexture(entry.Name, fileName, width, height, format.IsSrgb && exact8Bit ? "sRGB" : "Non-Color"), mapped);
     }
 
     public static string Sanitise(string name) => string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' ? c : '_'));

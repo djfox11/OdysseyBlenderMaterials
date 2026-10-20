@@ -42,8 +42,13 @@ public static class Ex
 
     public static Expr Binary(string op, Expr a, Expr b)
     {
-        if (a is Const ca && b is Const cb && Fold(op, ca.Value, cb.Value) is { } folded)
+        // Never fold to a non-finite value (inversesqrt(0) feeding 0 × ∞ = NaN on the GPU): left symbolic, × 0 still
+        // simplifies to 0, and anything that remains evaluates with Blender's safe math, which gives 0 there.
+        if (a is Const ca && b is Const cb && Fold(op, ca.Value, cb.Value) is { } folded && double.IsFinite(folded))
             return Num(folded);
+        // floatBitsToInt(x) compared with 0 tests x's sign (as double-sided materials test gl_FrontFacing): compare x.
+        if (op is "<" or "<=" or ">" or ">=" && Is(b, 0) && a is Call { Function: "floatBitsToInt", Args: [var bits] })
+            return Binary(op, bits, b);
         switch (op)
         {
             case "+":
@@ -141,7 +146,7 @@ public static class Ex
                 ("clamp", 3) => Math.Clamp(v[0], v[1], v[2]),
                 _ => null,
             };
-            if (folded is { } value)
+            if (folded is { } value && double.IsFinite(value))
                 return Num(value);
         }
         return new Call(function, args);

@@ -54,6 +54,24 @@ public class TraceTests
     }
 
     [Fact]
+    public void NeverFoldsToNonFiniteValues()
+    {
+        // A zero varying normalised (program 14660's tangents): 0 × inversesqrt(0) would fold to NaN.
+        var e = Run("o.x = 0.0 * inversesqrt(0.0) + y; o.y = inversesqrt(0.0);");
+        Assert.Equal("y", Out(e, "o.x"));
+        Assert.Equal("inversesqrt(0)", Out(e, "o.y"));
+    }
+
+    [Fact]
+    public void ReadsSignBitTestsAsComparisons()
+    {
+        // Double-sided materials: floatBitsToInt(gl_FrontFacing ? 1.0 : -1.0) <= 0 means "back facing".
+        var e = Run("o.x = floatBitsToInt(s) <= 0 ? 1.0 : 2.0;");
+        Assert.DoesNotContain("floatBitsToInt", Out(e, "o.x"));
+        Assert.Contains("s <= 0", Out(e, "o.x"));
+    }
+
+    [Fact]
     public void InlinesTempsAndNamesUniforms()
     {
         var e = Run("precise float temp_0; temp_0 = Mat.data[25].w; o.x = temp_0 * temp_0;");

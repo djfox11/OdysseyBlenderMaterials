@@ -37,6 +37,19 @@ the rewrite computes the same values; `--raw` prints the literal trace instead. 
 uses into one file each, plus `index.tsv`.
 
 ```powershell
+# 6 shards in parallel (PowerShell: start each with Start-Process, or run them one after another)
+dotnet run --project tools/ModelSweep -c Release -- <romfs> out/sweep --shard 0/6
+python tools/sweep_report.py out/sweep
+blender -b --factory-startup --python tools/blender/sweep.py -- <abs>/out/sweep <abs stage package dir> 0/8
+python tools/sweep_report.py out/sweep
+```
+
+The model sweep runs every ObjectData archive (actors and stage map parts) through the export path without writing
+packages: load, default pose, program lookup and trace, every texture decoded. Its Blender half builds each program's
+material once, with a stage package's lighting, and times its EEVEE compile. `out/sweep/report.md` lists what failed,
+inputs the graphs read without a value, builder warnings, light categories, wrap modes and compile times per world.
+
+```powershell
 dotnet test
 ```
 

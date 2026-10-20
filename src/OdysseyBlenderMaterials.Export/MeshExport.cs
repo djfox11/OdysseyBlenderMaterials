@@ -90,6 +90,9 @@ public static class MeshExport
         var u0 = Attr("_u0");
         var u1 = Attr("_u1");
         var c0 = Attr("_c0");
+        var p0 = Attr("_p0");
+        var u2 = Attr("_u2");
+        var t1 = Attr("_t1");
         int skinCount = shape.VertexSkinCount;
         int n = mesh.Positions.Length;
 
@@ -104,6 +107,9 @@ public static class MeshExport
         var uv0 = new float[n * 2];
         var uv1 = new float[n * 2];
         var color = new float[n * 4];
+        var position = new float[n * 3];
+        var uv2 = new float[n * 2];
+        var tangent1 = new float[n * 4];
 
         for (int v = 0; v < n; v++)
         {
@@ -137,10 +143,14 @@ public static class MeshExport
             sign[v] = tangent4.W;
             Put(bw, v, bitangent);
             Put(bwn, v, Normalise(bitangent));
-            // Missing attributes read as GL's default (0, 0, 0, 1).
+            // Missing attributes read as the studio binds them: white vertex colour, zero otherwise.
             (uv0[v * 2], uv0[v * 2 + 1]) = v < u0.Length ? (u0[v].X, u0[v].Y) : (0, 0);
             (uv1[v * 2], uv1[v * 2 + 1]) = v < u1.Length ? (u1[v].X, u1[v].Y) : (0, 0);
-            (color[v * 4], color[v * 4 + 1], color[v * 4 + 2], color[v * 4 + 3]) = v < c0.Length ? (c0[v].X, c0[v].Y, c0[v].Z, c0[v].W) : (0, 0, 0, 1);
+            (uv2[v * 2], uv2[v * 2 + 1]) = v < u2.Length ? (u2[v].X, u2[v].Y) : (0, 0);
+            (color[v * 4], color[v * 4 + 1], color[v * 4 + 2], color[v * 4 + 3]) = v < c0.Length ? (c0[v].X, c0[v].Y, c0[v].Z, c0[v].W) : (1, 1, 1, 1);
+            // Raw attributes some programs read in the fragment stage (per-vertex effects inlined there).
+            (position[v * 3], position[v * 3 + 1], position[v * 3 + 2]) = v < p0.Length ? (p0[v].X, p0[v].Y, p0[v].Z) : (0, 0, 0);
+            (tangent1[v * 4], tangent1[v * 4 + 1], tangent1[v * 4 + 2], tangent1[v * 4 + 3]) = v < t1.Length ? (t1[v].X, t1[v].Y, t1[v].Z, t1[v].W) : (0, 0, 0, 0);
         }
 
         return new PosedMesh
@@ -163,6 +173,9 @@ public static class MeshExport
                 ["aTexCoord0"] = (2, uv0),
                 ["aTexCoord1"] = (2, uv1),
                 ["aColor"] = (4, color),
+                ["aPosition"] = (3, position),
+                ["aTexCoord2"] = (2, uv2),
+                ["aTangent1"] = (4, tangent1),
             },
         };
     }
