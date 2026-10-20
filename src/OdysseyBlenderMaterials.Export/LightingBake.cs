@@ -85,6 +85,36 @@ public static class LightingBake
         return window;
     }
 
+    /// <summary>
+    /// The graphics area a scenario uses, chosen as the Odyssey Toolkit chooses it (stage_lighting._select_graphics_area):
+    /// among areas whose suffix is "Scenario&lt;n&gt;" or empty, the best by suffix (exact 2, empty 1), then area name
+    /// ("DefaultArea" 2, empty 1); the first on a tie. -1 when none fits.
+    /// </summary>
+    public static int ScenarioAreaIndex(IReadOnlyList<GraphicsArea> areas, int scenario)
+    {
+        string wanted = $"Scenario{scenario}";
+        int best = -1;
+        (int, int) bestScore = default;
+        for (int i = 0; i < areas.Count; i++)
+        {
+            var area = areas[i];
+            if (area.Suffix != "" && area.Suffix != wanted)
+                continue;
+            var score = (area.Suffix == wanted ? 2 : 1, area.AreaName == "DefaultArea" ? 2 : area.AreaName == "" ? 1 : 0);
+            if (best < 0 || score.CompareTo(bestScore) > 0)
+                (best, bestScore) = (i, score);
+        }
+        return best;
+    }
+
+    /// <summary>The area index for a scenario of a stage in the user's romfs (see <see cref="ScenarioAreaIndex"/>).</summary>
+    public static int ScenarioAreaIndex(GameRomFs romFs, string stage, int scenario)
+    {
+        var areas = GraphicsLibrary.Load(romFs).GetStageAreas(stage);
+        int index = ScenarioAreaIndex(areas, scenario);
+        return index >= 0 ? index : throw new InvalidDataException($"{stage} has no graphics area for scenario {scenario}.");
+    }
+
     /// <summary>Whether stage lighting can be baked here: the OpenGL version and renderer, or the reason it can't.</summary>
     public static bool CheckOpenGL(out string description)
     {

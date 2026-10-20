@@ -486,8 +486,8 @@ Still open:
    - **Licences:** everything third-party in the exe is MIT (BCnEncoder.Net: MIT or Unlicense), listed with
      copyrights in THIRD_PARTY_NOTICES.md, which ships with the exe.
      - The Syroot DLLs ship without a licence text: their upstream projects are MIT, to confirm.
-     - Our code and the studio's libraries have no licence chosen yet; the extension's manifest says
-       GPL-3.0-or-later. The Toolkit is GPL-2.0-or-later.
+     - **Chosen by the user (2026-10-20):** the extension is GPL-2.0-or-later, matching the Toolkit it goes into;
+       the exe's own code (this repo's C#, the studio's libraries) is MIT.
 6. The Toolkit adapter, when the user says go.
 
 ### Model sweep (2026-10-20)

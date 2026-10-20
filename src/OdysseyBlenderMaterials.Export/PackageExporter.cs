@@ -31,8 +31,8 @@ public sealed class PackageOptions
     public PackageCamera? Camera { get; init; }
 
     /// <summary>
-    /// "css" (Cafe Shader Studio's cube and view-space light), or a stage graphics area as "&lt;Stage&gt;[/&lt;area index&gt;]",
-    /// baked as the studio's actor view sets it up (<c>--lighting</c> takes the same values).
+    /// "css" (Cafe Shader Studio's cube and view-space light), or a stage graphics area as "&lt;Stage&gt;[/&lt;area index&gt;]"
+    /// or "&lt;Stage&gt;/scenario&lt;n&gt;" (the area the Odyssey Toolkit picks), baked as the studio's actor view sets it up.
     /// </summary>
     public string Lighting { get; init; } = "css";
 
@@ -96,7 +96,11 @@ public static class PackageExporter
         if (!options.Lighting.Equals("css", StringComparison.OrdinalIgnoreCase))
         {
             var spec = options.Lighting.Split('/');
-            int areaIndex = spec.Length > 1 && int.TryParse(spec[1], out int a) ? a : 0;
+            // <Stage>[/<area index>] or <Stage>/scenario<n> (the area the Odyssey Toolkit picks for that scenario).
+            int areaIndex = spec.Length > 1 && spec[1].StartsWith("scenario", StringComparison.OrdinalIgnoreCase)
+                            && int.TryParse(spec[1]["scenario".Length..], out int scenario)
+                ? LightingBake.ScenarioAreaIndex(romFs, spec[0], scenario)
+                : spec.Length > 1 && int.TryParse(spec[1], out int a) ? a : 0;
             baked = LightingBake.Bake(romFs, spec[0], areaIndex, categories, log);
             foreach (var note in baked.Notes)
                 log.WriteLine($"  lighting: {note}");

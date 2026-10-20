@@ -10,7 +10,7 @@ using OdysseyParticleStudio.Smo;
 // smo-materials: builds packages for the Blender extension from the user's romfs dump. Meant to be shipped with and
 // called by other add-ons (one self-contained exe); nothing from the game is bundled.
 //
-//   smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>]]
+//   smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>|/scenario<n>]]
 //                 [--no-meshes] [--action <name>] [--frame <n>] [--camera <capture-info.json>] [--force] [--json]
 //   smo-materials check-gl [--json]     whether stage lighting can be baked here (it needs OpenGL 4.5)
 //   smo-materials version [--json]
@@ -59,7 +59,7 @@ switch (positional.FirstOrDefault())
         break;
     default:
         return Finish(Usage, "error", null,
-            "smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>]] " +
+            "smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>|/scenario<n>]] " +
             "[--no-meshes] [--action <name>] [--frame <n>] [--camera <capture-info.json>] [--force] [--json]\n" +
             "smo-materials check-gl [--json]\nsmo-materials version [--json]");
 }

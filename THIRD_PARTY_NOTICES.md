@@ -1,9 +1,9 @@
 # Third-party notices
 
 `smo-materials.exe` (tools/SmoMaterials, published self-contained) bundles the components below. Each is under the MIT
-License (BCnEncoder.Net: MIT or Unlicense), whose text follows; ship this file with the exe. The Blender extension
-(`blender/smo_materials`) bundles none of them. Nothing from Super Mario Odyssey is included: packages are built from
-the user's own romfs dump.
+License (BCnEncoder.Net: MIT or Unlicense), whose text follows; ship this file with the exe. The exe's own code is MIT
+too (LICENSE). The Blender extension (`blender/smo_materials`, GPL-2.0-or-later) bundles none of them. Nothing from
+Super Mario Odyssey is included: packages are built from the user's own romfs dump.
 
 | Component | Used for | Licence | Copyright |
 |---|---|---|---|
@@ -16,7 +16,8 @@ the user's own romfs dump.
 | [Newtonsoft.Json](https://github.com/JamesNK/Newtonsoft.Json) | (a dependency of the KillzXGaming libraries) | MIT | (c) 2007 James Newton-King |
 | Syroot.BinaryData, Syroot.Maths, Syroot.NintenTools.NSW.Bntx (with EffectLibrary) | binary reading, BNTX textures | MIT (upstream Syroot projects; **no licence text ships with these DLLs: confirm before release**) | (c) Syroot |
 | .NET runtime and libraries (self-contained), System.Drawing.Common, Microsoft.Win32.SystemEvents | the runtime | MIT | (c) .NET Foundation and Contributors |
-| Odyssey Particle Studio libraries (Formats, Models, Sim, Smo, Vfx, Rendering) | reading the game, the studio's renderer | the author's (no licence chosen yet) | (c) the author |
+| Odyssey Particle Studio libraries (Formats, Models, Sim, Smo, Vfx, Rendering) | reading the game, the studio's renderer | MIT | (c) 2026 evanmcnicol |
+| OdysseyBlenderMaterials (Trace, Export, the tool) | tracing the shaders, the packages | MIT | (c) 2026 evanmcnicol |
 
 ## MIT License
 
