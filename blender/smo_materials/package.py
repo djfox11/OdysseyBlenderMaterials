@@ -90,20 +90,42 @@ def lighting_empty(info, collection):
     return empty
 
 
+SKY_FOLLOW = "SMO follow camera"
+
+
 def place_sky(objects, lighting, camera):
     """The sky as the studio draws it, behind everything: centred on the camera (it stands for infinitely far away),
-    scaled to half the camera's far clip, turned with the lighting empty, and casting no shadows."""
+    scaled to half the camera's far clip, turned with the lighting empty, and casting no shadows. The add-on keeps it
+    on the scene's active camera (follow_active_camera)."""
     radius = max(max(o.dimensions) for o in objects) * 0.5
-    scale = 0.5 * camera.data.clip_end / max(radius, 1e-6)
     for obj in objects:
         if lighting is not None:
             obj.parent = lighting
         obj.matrix_parent_inverse = Matrix.Identity(4)
-        obj.matrix_basis = GAME_TO_BLENDER @ Matrix.Scale(scale, 4)
+        obj.matrix_basis = GAME_TO_BLENDER
+        obj["smo_sky_radius"] = radius
         follow = obj.constraints.new("COPY_LOCATION")
-        follow.target = camera
+        follow.name = SKY_FOLLOW
         if hasattr(obj, "visible_shadow"):
             obj.visible_shadow = False
+    follow_active_camera(bpy.context.scene, camera)
+
+
+def follow_active_camera(scene, camera=None):
+    """Moves the scene's skies onto its active camera (or camera): the follow constraint's target, and the scale that
+    puts the sky at half that camera's far clip. Changes nothing when they already match, so it can run on every
+    depsgraph update."""
+    camera = camera or scene.camera
+    if camera is None or camera.type != "CAMERA":
+        return
+    for obj in scene.objects:
+        if obj.get("smo_role") != "sky" or (follow := obj.constraints.get(SKY_FOLLOW)) is None:
+            continue
+        if follow.target is not camera:
+            follow.target = camera
+        scale = 0.5 * camera.data.clip_end / max(obj.get("smo_sky_radius", 1.0), 1e-6)
+        if abs(obj.scale[0] - scale) > 1e-6 * scale:
+            obj.scale = (scale, scale, scale)
 
 
 def floats(data, offset, count):

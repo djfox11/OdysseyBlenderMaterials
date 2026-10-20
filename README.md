@@ -57,6 +57,10 @@ the studio's renderer (a hidden OpenGL window), and adds the area's sky. Render 
 transform: the materials do the game's tone mapping themselves. Set Preferences › Viewport › Anisotropic Filtering to
 8× (as the studio samples); at Blender's default 2× the sky's horizon looks slightly off.
 
+The sky follows the scene's active camera (switching cameras or camera markers moves it) and resizes to half that
+camera's far clip, so it always stays behind everything. Free viewport navigation isn't a camera, so there the sky stays
+where the active camera is.
+
 With stage lighting the import adds an **SMO Lighting** empty. Rotate it (Z by default; unlock X and Y to tilt) to turn
 the stage lighting and sky around the actor; it can be keyframed. The arrow under it shows where the sun is.
 

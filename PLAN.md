@@ -327,6 +327,8 @@ importer (BFRES/BNTX in Python, rigs, animation, stages); this project supplies 
      - In Blender the sky gets only the display pass, as the studio draws it outside the G-buffer: no sun, no fog.
      - It follows the camera (Copy Location; it stands for infinitely far away), is scaled to half the far clip, and
        casts no shadows.
+     - The add-on's depsgraph and frame-change handlers keep it on the scene's active camera and resize it to that
+       camera's far clip. Checked by switching cameras, changing the far clip, and camera markers, on 4.5.5 and 5.2.
    - **Lighting rotation.** Importing with stage lighting adds an `SMO Lighting` empty, with Z rotation only by
      default, and a non-selectable arrow showing the sun.
      - Drivers (no Python expressions) feed its world rotation to two shared groups, `SMO To Lighting` and
