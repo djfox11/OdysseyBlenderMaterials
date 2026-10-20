@@ -1,18 +1,20 @@
 """Imports a package written by BlenderExport: posed meshes with the attributes the material traces read, materials
-rebuilt from their traced programs, and the camera the package was set up for."""
+rebuilt from their traced programs, and the camera the package was set up for. apply() puts a package's materials on
+meshes another importer made instead (standard Blender data: split normals, UV maps, colour attributes)."""
 
 import json
 import math
+import re
 import struct
 from pathlib import Path
 
 import bpy
 from mathutils import Matrix, Vector
 
-from . import compositor, graph
+from . import compositor, graph, groups
 
-# The game is Y-up; Blender is Z-up. Objects keep game coordinates in their local space and are stood up by this
-# rotation, so object space stays game world space for the materials.
+# The game is Y-up; Blender is Z-up. Our objects keep game coordinates in their local space and are stood up by this
+# rotation; the materials work in game world space from Blender world space (groups.game_space).
 GAME_TO_BLENDER = Matrix.Rotation(math.radians(90), 4, "X")
 
 ATTRIBUTE_TYPES = {1: "FLOAT", 2: "FLOAT2", 3: "FLOAT_VECTOR", 4: "FLOAT_COLOR"}
@@ -30,6 +32,9 @@ def load(path, report=print):
 
     collection = bpy.data.collections.new(package["actor"])
     bpy.context.scene.collection.children.link(collection)
+    # Our meshes are in game units (the materials' game-space groups and the compositor read this).
+    if groups.UNIT_PROPERTY not in bpy.context.scene:
+        bpy.context.scene[groups.UNIT_PROPERTY] = 1.0
     camera = build_camera(package["camera"], package["actor"], collection)
     info = package.get("lightingInfo")
     lighting = lighting_empty(info, collection) if info else None
@@ -67,6 +72,82 @@ def load(path, report=print):
     if info:
         compositor.setup(bpy.context.scene, package, base_dir, lighting, camera, graph.load_image, report)
     return objects + sky, camera, package
+
+
+def apply(path, objects, inputs, unit=1.0, report=print):
+    """Puts the package's materials on objects another importer made (e.g. one written with BlenderExport
+    --no-meshes): each material slot whose material is named like one of the package's (Blender's .001 suffixes
+    ignored) gets that material, rebuilt to read standard data (graph.MeshInputs). unit is the meshes' Blender units per
+    game unit. Stage lighting brings the lighting empty, the sky (following the scene's camera) and the compositor
+    stage, as an import does. Returns the number of slots set."""
+    path = Path(path)
+    package = json.loads(path.read_text(encoding="utf-8"))
+    if package.get("format") != "smo-blender-package":
+        raise ValueError(f"{path} is not an SMO Blender package")
+    base_dir = path.parent
+    scene = bpy.context.scene
+    scene[groups.UNIT_PROPERTY] = float(unit)
+    info = package.get("lightingInfo")
+    collection = bpy.data.collections.new(f"{package['actor']} lighting")
+    scene.collection.children.link(collection)
+    lighting = lighting_empty(info, collection) if info else None
+    if info:
+        compositor.ensure_passes(scene)
+    for index, program in package["programs"].items():
+        for note in program.get("notes", []):
+            report(f"program {index}: {note}")
+
+    roles = {m["material"]: m.get("role", "actor") for m in package["meshes"]}
+    by_name = {}
+    for key, material in package["materials"].items():
+        if roles.get(key, "actor") == "actor":
+            by_name.setdefault(material["name"], []).append(key)
+    built, missing, reported, applied = {}, set(), set(), 0
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            if slot.material is None:
+                continue
+            name = slot.material.get("smo_source_name") or re.sub(r"\.\d{3}$", "", slot.material.name)
+            keys = by_name.get(name)
+            if not keys:
+                missing.add(name)
+                continue
+            if len(keys) > 1 and name not in reported:
+                reported.add(name)
+                report(f"{name}: {len(keys)} variants in the package (archives or skin counts: {', '.join(keys)}); using {keys[0]}")
+            key = keys[0]
+            if key not in built:
+                material = package["materials"][key]
+                program = package["programs"][str(material["program"])]
+                built[key] = graph.build_material(f"{material['archive']} {material['name']}", package, program, material,
+                                                  base_dir, report, lighting, "actor", inputs)
+                built[key]["smo_source_name"] = name
+            slot.material = built[key]
+            applied += 1
+    if missing:
+        report(f"no package material for: {', '.join(sorted(missing))}")
+
+    sky_meshes = [m for m in package["meshes"] if m.get("role") == "sky"]
+    if sky_meshes:
+        data = (base_dir / package["binary"]).read_bytes()
+        sky = []
+        for mesh_info in sky_meshes:
+            material = package["materials"][mesh_info["material"]]
+            program = package["programs"][str(material["program"])]
+            mesh = build_mesh(mesh_info, data)
+            mesh.materials.append(graph.build_material(f"{material['archive']} {material['name']}", package, program, material,
+                                                       base_dir, report, lighting, "sky"))
+            obj = bpy.data.objects.new(mesh_info["name"].split("/")[-1], mesh)
+            obj["smo_role"] = "sky"
+            obj.matrix_world = GAME_TO_BLENDER
+            collection.objects.link(obj)
+            sky.append(obj)
+        place_sky(sky, lighting, scene.camera)
+    if info:
+        compositor.setup(scene, package, base_dir, lighting, scene.camera, graph.load_image, report)
+    return applied
 
 
 def lighting_empty(info, collection):

@@ -34,6 +34,12 @@ public sealed class PackageOptions
     /// baked as the studio's actor view sets it up (<c>--lighting</c> takes the same values).
     /// </summary>
     public string Lighting { get; init; } = "css";
+
+    /// <summary>
+    /// False writes the actor's materials, textures and lighting without its meshes, for meshes another importer made
+    /// (the extension's Apply SMO Materials); the sky's meshes are still written.
+    /// </summary>
+    public bool Meshes { get; init; } = true;
 }
 
 /// <summary>
@@ -102,6 +108,8 @@ public static class PackageExporter
                 string key = $"{mesh.Owner.ArchiveName}/{mesh.Material.Name}/{mesh.SkinCount}";
                 if (!materials.ContainsKey(key))
                     materials[key] = ExportMaterial(mesh, shaders, engine, WriteTexture, programs, log);
+                if (role == "actor" && !options.Meshes)
+                    continue;
 
                 var attributes = new JsonObject();
                 foreach (var (name, (components, values)) in mesh.Attributes)

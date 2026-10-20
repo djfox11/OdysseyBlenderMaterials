@@ -423,8 +423,49 @@ Still open:
        the system ran low on memory.
      - Translucent pixels over fogged opaque ones get the fog's tint on the translucent layer too (the game fogs
        before blending them); a small approximation.
-3. **Materials separate from our meshes:** a material and lighting cache, and an input adapter reading standard Blender
-   data (UVs, colour attributes, split normals, deformed normals and tangents); the game's tangents vs MikkTSpace.
+3. ✅ **Materials separate from our meshes** (2026-10-20):
+   - **World-based graphs.** Every generated graph now works in game world space derived from Blender world space,
+     through shared groups (`SMO World → Game`, `SMO Game → World`, with "(point)" variants):
+     - the axis swap, and for points the game unit (the scene's `smo_game_unit`: Blender units per game unit, which
+       drives the materials and the compositor stage);
+     - view transforms go world ↔ camera; positions come from Geometry › Position;
+     - our exported attributes go object → world → game, so moving or rotating any object shades correctly.
+
+     Our imports: parity unchanged (1.10 / 1.22 / 1.56). The rigid-rotation test still renders identically (max
+     1/255), compositor included.
+   - **Standard inputs** (`graph.MeshInputs(standard=True)`):
+
+     | Input | Read from |
+     |---|---|
+     | Normals | Geometry › Normal (custom split normals) |
+     | Tangent and bitangent | Two Normal Map nodes fed pure tangent-space X / Y, which return Blender's MikkTSpace tangent and signed bitangent for the first UV map |
+     | Game tangents, if the importer kept them | Optional `tangent` attribute (xyz in object space, w the sign) |
+     | UV sets | Named UV maps, v flipped back |
+     | Vertex colour | The colour attribute |
+     | `aPosition` | The object-space offset |
+
+   - **Material-only export:** `BlenderExport --no-meshes` writes the actor's materials, textures, lighting and sky,
+     without its meshes. **Object › Apply SMO Materials**:
+     - gives material slots named like the package's materials (Blender's `.001` suffixes ignored) the rebuilt
+       materials;
+     - takes the game unit, the UV map names and the colour attribute;
+     - brings the lighting empty, the sky and the compositor stage, as an import does.
+   - **Fidelity test** (`tools/blender/standard_parity.py`): Kuribo rebuilt as a generic importer would (Z-up vertex
+     data scaled by 0.01, custom split normals, `UVMap` / `UVMap.001`, a `Col` attribute, BFRES-named slots, no SMO
+     attributes), materials applied from a `--no-meshes` package:
+
+     | Tangents | mean \|Δ\| | within 8/255 |
+     |---|---|---|
+     | MikkTSpace | 1.234 (5.2: 1.200) | 98.68 % |
+     | the game's | 1.232 | 98.69 % |
+     | our attributes (for comparison) | 1.221 | 98.69 % |
+
+     - MikkTSpace on Blender's v-flipped UVs matches the game's tangent frame as is. Negating its bitangent, which
+       I'd assumed was needed, gave 4.6.
+   - **Not yet tested against a rig:** the standard inputs read evaluated geometry, so they follow armature
+     deformation, but no posed-rig comparison exists yet.
+   - **Name matching takes the first variant:** a material name with several variants in the package (skin counts,
+     several archives) takes the first, and the apply reports it.
 4. ✅ **Translucency:** fog and compose for the whole frame: done with the compositor stage (step 2).
 5. **Packaging:** a self-contained exe, an OpenGL 4.5 check, a versioned cache, and a licence audit (the Toolkit is
    GPL-2.0-or-later).

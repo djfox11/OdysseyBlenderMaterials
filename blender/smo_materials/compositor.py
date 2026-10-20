@@ -18,6 +18,7 @@ import bpy
 
 NEW_API = bpy.app.version >= (5, 0, 0)
 FOG_AOV = "smo_fog"
+UNIT_PROPERTY = "smo_game_unit"  # Blender units per game unit (groups.UNIT_PROPERTY)
 CAMERA_LABELS = ("Camera X", "Camera Y", "Camera Z")
 
 
@@ -139,6 +140,17 @@ def _drive(socket, target, transform_type, expression=None, variables=()):
         variable.targets[0].transform_space = "WORLD_SPACE"
 
 
+def _drive_scene_property(socket, scene, prop):
+    """Drives a socket from a scene custom property (the game unit, shared with the materials)."""
+    curve = socket.driver_add("default_value")
+    curve.driver.type = "AVERAGE"
+    variable = curve.driver.variables.new()
+    variable.type = "SINGLE_PROP"
+    variable.targets[0].id_type = "SCENE"
+    variable.targets[0].id = scene
+    variable.targets[0].data_path = f'["{prop}"]'
+
+
 def _lighting_rotation(b, empty):
     """The empty's world rotation R as nine driven values R[row][column] (Blender XYZ Euler: Rz·Ry·Rx)."""
     angles = (("x", "ROT_X"), ("y", "ROT_Y"), ("z", "ROT_Z"))
@@ -196,18 +208,19 @@ def _sky_tint(b, info, sky_images, position, empty, camera):
     return [b.math("MULTIPLY", c, scale) for c in sample[:3]]
 
 
-def _fog(b, rgb, info, depth, position, mask, sky_images, empty, camera):
+def _fog(b, rgb, info, depth, position, mask, sky_images, empty, camera, unit):
     """alRenderFog over the pixels the materials marked (smo_fog = 1): distance fog by depth, height fog by world height
     (when enabled), mixed (blend type 0) and tinted by the sky. Out = fog · (1 − T) + colour · T."""
     fog, y_fog = info["fog"], info["yFog"]
     z_on = b.value("Fog on (0/1)", 1.0 if fog["Enabled"] else 0.0)
     z_start, z_slope, z_max = b.value("Fog start", fog["Start"]), b.value("Fog slope", fog["Slope"]), b.value("Fog max", fog["Max"])
+    depth = b.math("DIVIDE", depth, unit)  # passes are in Blender units, fog in game units
     z_fog = b.math("MULTIPLY", _intensity(b, b.math("SUBTRACT", depth, z_start), z_slope, z_max), z_on)
 
     y_on = b.value("Height fog on (0/1)", 1.0 if (y_fog["Enabled"] and info.get("heightFog", False)) else 0.0)
     y_start = b.value("Height fog start", y_fog["Start"] - info.get("elevation", 0.0))
     y_slope, y_max = b.value("Height fog slope", y_fog["Slope"]), b.value("Height fog max", y_fog["Max"])
-    height = b.split_xyz(position)[2]  # Blender Z = game Y
+    height = b.math("DIVIDE", b.split_xyz(position)[2], unit)  # Blender Z = game Y
     y_fog_amount = b.math("MULTIPLY", _intensity(b, b.math("SUBTRACT", b.math("SUBTRACT", y_start, 1.0), height), y_slope, y_max), y_on)
 
     rate = b.math("DIVIDE", z_fog, b.math("ADD", b.math("ADD", z_fog, y_fog_amount), 0.00001))
@@ -293,7 +306,7 @@ def _cartoon(b, rgb, tone_map):
     return result
 
 
-def stage_group(name, info, sky_images, lut_image, empty, camera):
+def stage_group(name, info, sky_images, lut_image, empty, camera, scene):
     """The compositor group: Image, Depth, Position, Fog (mask) in; fogged and composed Image out (alpha kept)."""
     group = bpy.data.node_groups.get(name)
     if group is not None:
@@ -308,7 +321,10 @@ def stage_group(name, info, sky_images, lut_image, empty, camera):
     r, g, bl, a = b.split_rgba(inputs.outputs["Image"])
     rgb = [r, g, bl]
     if info["fog"]["Enabled"] or (info["yFog"]["Enabled"] and info.get("heightFog", False)):
-        rgb = _fog(b, rgb, info, inputs.outputs["Depth"], inputs.outputs["Position"], inputs.outputs["Fog"], sky_images, empty, camera)
+        unit = b.value("Game unit (Blender units per game unit)", float(scene.get(UNIT_PROPERTY, 1.0)))
+        _drive_scene_property(unit.node.outputs[0], scene, UNIT_PROPERTY)
+        rgb = _fog(b, rgb, info, inputs.outputs["Depth"], inputs.outputs["Position"], inputs.outputs["Fog"], sky_images, empty, camera,
+                   unit)
     rgb = _display(b, rgb, info["toneMap"], lut_image)
     group.links.new(b.combine_rgba(*rgb, a), outputs.inputs["Image"])
     _arrange(group)
@@ -345,7 +361,7 @@ def setup(scene, package, base_dir, empty, camera, load_image, report):
     ensure_passes(scene)
     sky = [load_image(base_dir, f, "Non-Color") for f in environment.get("stageCube", [])]
     lut = load_image(base_dir, environment["colorCorrection"], "Non-Color") if environment.get("colorCorrection") else None
-    group = stage_group(f"SMO Stage ({info['stage']} {info['areaIndex']})", info, sky, lut, empty, camera)
+    group = stage_group(f"SMO Stage ({info['stage']} {info['areaIndex']})", info, sky, lut, empty, camera, scene)
 
     tree = _scene_tree(scene)
     nodes, links = tree.nodes, tree.links

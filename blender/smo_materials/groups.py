@@ -246,68 +246,110 @@ def cube_sampler(name, images):
     return group
 
 
+def _axes(nodes, links, socket, game_to_blender, x, y=0):
+    """Game (Y-up) ↔ Blender (Z-up), as our imported objects' +90° X rotation: (x, y, z) → (x, −z, y) and back."""
+    split = nodes.new("ShaderNodeSeparateXYZ")
+    split.location = (x, y)
+    links.new(socket, split.inputs[0])
+    negate = nodes.new("ShaderNodeMath")
+    negate.operation = "MULTIPLY"
+    negate.inputs[1].default_value = -1.0
+    negate.location = (x + 150, y - 100)
+    join = nodes.new("ShaderNodeCombineXYZ")
+    join.location = (x + 300, y)
+    join.label = "Game → Blender axes" if game_to_blender else "Blender → game axes"
+    links.new(split.outputs[0], join.inputs[0])
+    if game_to_blender:
+        links.new(split.outputs[2], negate.inputs[0])
+        links.new(negate.outputs[0], join.inputs[1])
+        links.new(split.outputs[1], join.inputs[2])
+    else:
+        links.new(split.outputs[2], join.inputs[1])
+        links.new(split.outputs[1], negate.inputs[0])
+        links.new(negate.outputs[0], join.inputs[2])
+    return join.outputs[0]
+
+
+def _vector_group(name):
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    group.interface.new_socket(name="Vector", in_out="INPUT", socket_type="NodeSocketVector")
+    group.interface.new_socket(name="Vector", in_out="OUTPUT", socket_type="NodeSocketVector")
+    inputs = group.nodes.new("NodeGroupInput")
+    inputs.location = (-800, 0)
+    outputs = group.nodes.new("NodeGroupOutput")
+    outputs.location = (800, 0)
+    return group, inputs, outputs
+
+
+UNIT_PROPERTY = "smo_game_unit"
+
+
+def game_space(to_game, point, scene):
+    """Blender world ↔ game world, the space every generated graph works in: the axis swap, and for points the game
+    unit (Blender units per game unit, the scene's smo_game_unit property, 1 for our own imports; another importer may
+    scale the game's centimetres down). Shared by every material, so the scene's one value sets them all."""
+    name = f"SMO {'World → Game' if to_game else 'Game → World'}{' (point)' if point else ''}"
+    group = bpy.data.node_groups.get(name)
+    if group is not None:
+        return group
+    group, inputs, outputs = _vector_group(name)
+    nodes, links = group.nodes, group.links
+    socket = inputs.outputs[0]
+    if point:
+        unit = nodes.new("ShaderNodeValue")
+        unit.name = unit.label = "Game unit (Blender units per game unit)"
+        unit.location = (-600, -250)
+        unit.outputs[0].default_value = float(scene.get(UNIT_PROPERTY, 1.0)) if scene is not None else 1.0
+        if scene is not None:
+            curve = unit.outputs[0].driver_add("default_value")
+            curve.driver.type = "AVERAGE"
+            variable = curve.driver.variables.new()
+            variable.type = "SINGLE_PROP"
+            variable.targets[0].id_type = "SCENE"
+            variable.targets[0].id = scene
+            variable.targets[0].data_path = f'["{UNIT_PROPERTY}"]'
+        scale = nodes.new("ShaderNodeVectorMath")
+        scale.operation = "DIVIDE" if to_game else "MULTIPLY"
+        scale.location = (-400, 0) if to_game else (400, 0)
+        combine = nodes.new("ShaderNodeCombineXYZ")
+        combine.location = (-400, -250)
+        for i in range(3):
+            links.new(unit.outputs[0], combine.inputs[i])
+    if to_game:
+        if point:
+            links.new(socket, scale.inputs[0])
+            links.new(combine.outputs[0], scale.inputs[1])
+            socket = scale.outputs[0]
+        socket = _axes(nodes, links, socket, False, -100)
+    else:
+        socket = _axes(nodes, links, socket, True, -500)
+        if point:
+            links.new(socket, scale.inputs[0])
+            links.new(combine.outputs[0], scale.inputs[1])
+            socket = scale.outputs[0]
+    links.new(socket, outputs.inputs[0])
+    return group
+
+
 def lighting_frame(to_lighting, empty):
-    """Converts a direction between object space (game axes, as the traces use it) and the lighting frame: the baked
-    lighting's world, turned by the rotation of the lighting empty. "SMO To Lighting" takes an object-space direction
-    (object → world, undo the empty's rotation, Blender Z-up → game Y-up); "SMO From Lighting" does the reverse. With
-    the empty unrotated and the object stood up as imported, both are the identity, so a rotated actor keeps the scene's
-    lighting and a rotated empty turns all of it: light cubes, the sun, the fog's sky tint. The empty's world rotation
-    drives the Vector Rotate node (no Python expression, so it works without auto-run scripts)."""
+    """Converts a game-space direction to or from the lighting frame: the baked lighting's world, turned by the
+    rotation of the lighting empty. "SMO To Lighting" undoes the empty's rotation (game → Blender axes, rotate back,
+    → game axes); "SMO From Lighting" applies it. With the empty unrotated both are the identity; a rotated empty turns
+    all of the lighting: light cubes, the sun, the fog's sky tint. The empty's world rotation drives the Vector Rotate
+    node (no Python expression, so it works without auto-run scripts)."""
     name = "SMO To Lighting" if to_lighting else "SMO From Lighting"
     group = bpy.data.node_groups.get(name)
     if group is None:
-        group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-        group.interface.new_socket(name="Vector", in_out="INPUT", socket_type="NodeSocketVector")
-        group.interface.new_socket(name="Vector", in_out="OUTPUT", socket_type="NodeSocketVector")
+        group, inputs, outputs = _vector_group(name)
         nodes, links = group.nodes, group.links
-        inputs = nodes.new("NodeGroupInput")
-        inputs.location = (-800, 0)
-        outputs = nodes.new("NodeGroupOutput")
-        outputs.location = (800, 0)
-
-        def transform(socket, convert_from, convert_to, x):
-            node = nodes.new("ShaderNodeVectorTransform")
-            node.vector_type, node.convert_from, node.convert_to = "VECTOR", convert_from, convert_to
-            node.location = (x, 0)
-            links.new(socket, node.inputs[0])
-            return node.outputs[0]
-
-        def axes(socket, game_to_blender, x):
-            """Game (Y-up) ↔ Blender (Z-up), as the imported objects' +90° X rotation: (x, y, z) → (x, −z, y) and back."""
-            split = nodes.new("ShaderNodeSeparateXYZ")
-            split.location = (x, 0)
-            links.new(socket, split.inputs[0])
-            negate = nodes.new("ShaderNodeMath")
-            negate.operation = "MULTIPLY"
-            negate.inputs[1].default_value = -1.0
-            negate.location = (x + 150, -100)
-            join = nodes.new("ShaderNodeCombineXYZ")
-            join.location = (x + 300, 0)
-            join.label = "Game → Blender axes" if game_to_blender else "Blender → game axes"
-            links.new(split.outputs[0], join.inputs[0])
-            if game_to_blender:
-                links.new(split.outputs[2], negate.inputs[0])
-                links.new(negate.outputs[0], join.inputs[1])
-                links.new(split.outputs[1], join.inputs[2])
-            else:
-                links.new(split.outputs[2], join.inputs[1])
-                links.new(split.outputs[1], negate.inputs[0])
-                links.new(negate.outputs[0], join.inputs[2])
-            return join.outputs[0]
-
         rotate = nodes.new("ShaderNodeVectorRotate")
         rotate.name = "Lighting rotation"
         rotate.label = "Lighting rotation (driven by the lighting empty)"
         rotate.rotation_type = "EULER_XYZ"
         rotate.invert = to_lighting
-        if to_lighting:
-            rotate.location = (-200, 0)
-            links.new(transform(inputs.outputs[0], "OBJECT", "WORLD", -500), rotate.inputs["Vector"])
-            links.new(axes(rotate.outputs[0], False, 50), outputs.inputs[0])
-        else:
-            rotate.location = (0, 0)
-            links.new(axes(inputs.outputs[0], True, -600), rotate.inputs["Vector"])
-            links.new(transform(rotate.outputs[0], "WORLD", "OBJECT", 300), outputs.inputs[0])
+        rotate.location = (0, 0)
+        links.new(_axes(nodes, links, inputs.outputs[0], True, -600), rotate.inputs["Vector"])
+        links.new(_axes(nodes, links, rotate.outputs[0], False, 250), outputs.inputs[0])
     _drive_rotation(group.nodes["Lighting rotation"].inputs["Rotation"], empty)
     return group
 

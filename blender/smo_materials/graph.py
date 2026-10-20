@@ -53,6 +53,19 @@ class Val:
         return Val(len(values), const=tuple(float(v) for v in values))
 
 
+class MeshInputs:
+    """Where a material's geometry inputs come from. attributes (our imports): the exporter's game-space attributes
+    (Nw, Tw, Bw…, exact game normals and tangents). standard (any importer's meshes): split normals, MikkTSpace
+    tangents from uv_maps[0], UV maps by name (game UV set i = uv_maps[i]) and a colour attribute (empty: the active
+    one), so armature deformation and edits carry through."""
+
+    def __init__(self, standard=False, uv_maps=("UVMap",), color="", tangent=""):
+        self.standard, self.uv_maps, self.color = standard, tuple(uv_maps), color
+        # A point attribute with the game's tangents (xyz in object space, w the bitangent sign), when the importer
+        # keeps them; empty: MikkTSpace from uv_maps[0].
+        self.tangent = tangent
+
+
 # Channels in the order their nodes are laid out (top to bottom); a node shared by several goes with the first.
 CHANNELS = [
     ("baseColor", "Base Color", "NodeSocketColor"),
@@ -102,11 +115,12 @@ def node_inputs(node):
 
 
 class MaterialBuilder:
-    def __init__(self, tree, package, program, material, base_dir, report, lighting_empty=None):
+    def __init__(self, tree, package, program, material, base_dir, report, lighting_empty=None, inputs=None):
         self.tree, self.nodes, self.links = tree, tree.nodes, tree.links
         self.package, self.program, self.material, self.base_dir = package, program, material, base_dir
         self.report = report
         self.lighting_empty = lighting_empty  # turns the stage lighting (None: lighting fixed to the object)
+        self.inputs = inputs or MeshInputs()
         self.vals = {}
         self.column = 0
         self.band = "lightBuf"
@@ -335,21 +349,72 @@ class MaterialBuilder:
         node.label = self.ATTRIBUTE_LABELS.get(name, name)
         return node
 
+    def space(self, val, to_game, point):
+        """Blender world ↔ game world (groups.game_space): the axis swap, and the game unit for points."""
+        node = self.new("ShaderNodeGroup")
+        node.node_tree = groups.game_space(to_game, point, bpy.context.scene)
+        node.label = ("World → game" if to_game else "Game → world") + (" (point)" if point else "")
+        self.feed(node.inputs[0], self.vector_part(val))
+        return Val(3, node.outputs[0])
+
+    def unit(self):
+        """Blender units per game unit (the scene's smo_game_unit): a game point through Game → World, x component."""
+        return self.component(self.space(Val.of(1.0, 0.0, 0.0), to_game=False, point=True), 0)
+
     def transform(self, val, to_camera, point):
-        """World (object space) ↔ the game's view space. Blender's "Camera" space looks down +Z (Cycles' convention,
-        which EEVEE's Vector Transform shares); GL view space looks down −Z, so z is negated on the way in and out."""
+        """Game world ↔ the game's view space, through Blender world and camera space. Blender's "Camera" space looks
+        down +Z (Cycles' convention, which EEVEE's Vector Transform shares); GL view space looks down −Z, so z is
+        negated on the way in and out; view-space points stay in game units."""
         flip = Val.of(1.0, 1.0, -1.0)
         node = self.new("ShaderNodeVectorTransform")
         node.vector_type = "POINT" if point else "VECTOR"
-        node.convert_from, node.convert_to = ("OBJECT", "CAMERA") if to_camera else ("CAMERA", "OBJECT")
+        node.convert_from, node.convert_to = ("WORLD", "CAMERA") if to_camera else ("CAMERA", "WORLD")
         node.label = ("World → view" if to_camera else "View → world") + (" (point)" if point else "")
         if to_camera:
-            self.feed(node.inputs[0], self.vector_part(val))
+            self.feed(node.inputs[0], self.space(val, to_game=False, point=point))
             result = self.vmath("MULTIPLY", Val(3, node.outputs[0]), flip)
-        else:
-            self.feed(node.inputs[0], self.vmath("MULTIPLY", self.vector_part(val), flip))
-            result = Val(3, node.outputs[0])
-        return result
+            if point:
+                unit = self.unit()
+                result = self.vmath("DIVIDE", result, self.combine([unit, unit, unit]))
+            return result
+        view = self.vmath("MULTIPLY", self.vector_part(val), flip)
+        if point:
+            unit = self.unit()
+            view = self.vmath("MULTIPLY", view, self.combine([unit, unit, unit]))
+        self.feed(node.inputs[0], view)
+        return self.space(Val(3, node.outputs[0]), to_game=True, point=point)
+
+    def object_to_game(self, val):
+        """An object-space direction (our exported attributes) → game world, through Blender world."""
+        node = self.new("ShaderNodeVectorTransform")
+        node.vector_type = "VECTOR"
+        node.convert_from, node.convert_to = "OBJECT", "WORLD"
+        self.feed(node.inputs[0], self.vector_part(val))
+        return self.space(Val(3, node.outputs[0]), to_game=True, point=False)
+
+    def standard_input(self, name):
+        """A geometry input from standard Blender data (any importer's meshes, deformed by armatures), in game world:
+        the shading normal; MikkTSpace tangent and bitangent from the first UV map (two Normal Map nodes fed pure
+        tangent-space X and Y, which return the world tangent and the signed bitangent)."""
+        base = name[:-2] if name.endswith("_n") else name
+        if base == "Nw":
+            return self.space(Val(3, self.new("ShaderNodeNewGeometry").outputs["Normal"]), to_game=True, point=False)
+        if self.inputs.tangent:
+            node = self.attribute(self.inputs.tangent)
+            node.label = f"Game tangent ({self.inputs.tangent})"
+            tangent = self.vmath("NORMALIZE", self.object_to_game(Val(3, node.outputs["Color"])))
+            if base == "Tw":
+                return tangent
+            normal = self.vmath("NORMALIZE", self.standard_input("Nw"))
+            return self.vmath("SCALE", self.vmath("CROSS_PRODUCT", normal, tangent), Val(1, node.outputs["Alpha"]))
+        node = self.new("ShaderNodeNormalMap")
+        node.space = "TANGENT"
+        node.uv_map = self.inputs.uv_maps[0]
+        node.label = "MikkTSpace " + ("tangent" if base == "Tw" else "bitangent")
+        node.inputs["Color"].default_value = (1.0, 0.5, 0.5, 1.0) if base == "Tw" else (0.5, 1.0, 0.5, 1.0)
+        # As Blender gives them: measured against the game's own tangents, MikkTSpace on Blender's (v-flipped) UVs
+        # matches (Kuribo: mean |Δ| 1.234 vs 1.232 with the game's tangents; with the bitangent negated, 4.6).
+        return self.space(Val(3, node.outputs["Normal"]), to_game=True, point=False)
 
     def lighting_frame(self, val, to_lighting):
         """A direction between object space and the lighting frame (see groups.lighting_frame); unchanged without a
@@ -384,10 +449,13 @@ class MaterialBuilder:
         return value
 
     def leaf_value(self, name, width):
+        standard = self.inputs.standard
         if name in GEOMETRY:
-            return Val(3, self.attribute(name).outputs["Vector"])
+            if standard:
+                return self.standard_input(name)
+            return self.object_to_game(Val(3, self.attribute(name).outputs["Vector"]))
         if name == "Pw":
-            return Val(3, self.new("ShaderNodeTexCoord").outputs["Object"])
+            return self.space(Val(3, self.new("ShaderNodeNewGeometry").outputs["Position"]), to_game=True, point=True)
         if name in ("Pv", "Pv_n"):
             pv = self.transform(self.leaf("Pw", 3), to_camera=True, point=True)
             return self.vmath("NORMALIZE", pv) if name == "Pv_n" else pv
@@ -398,6 +466,33 @@ class MaterialBuilder:
             depth_row = self.package["uniforms"].get("envView[22]", [0.1, 10000.0, 9999.9, 1 / 9999.9])
             minus_z = self.math("MULTIPLY", self.component(self.leaf("Pv", 3), 2), Val.of(-1.0))
             return self.math("MULTIPLY", self.math("SUBTRACT", minus_z, Val.of(depth_row[0])), Val.of(depth_row[3]))
+        if standard and name in ("aTexCoord0", "aTexCoord1", "aTexCoord2"):
+            uv_maps = self.inputs.uv_maps
+            index = int(name[-1])
+            if index >= len(uv_maps):
+                self.warn(f"{name}: no UV map {index}; using 0")
+                return Val.of(0.0, 0.0, 0.0, 1.0)
+            node = self.attribute(uv_maps[index])
+            node.label = f"{name} ({uv_maps[index]})"
+            uv = Val(3, node.outputs["Vector"])
+            # Blender's v is the game's flipped.
+            flipped = self.combine([self.component(uv, 0), self.math("SUBTRACT", Val.of(1.0), self.component(uv, 1))])
+            return Val(4, flipped.sock, w=Val.of(1.0))
+        if standard and name == "aColor":
+            node = self.new("ShaderNodeVertexColor")
+            node.layer_name = self.inputs.color
+            node.label = f"Vertex colour ({self.inputs.color or 'active'})"
+            return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
+        if standard and name == "aPosition":
+            # Model-space position: the object-space offset, in game axes and units (deformed, unlike the game's).
+            node = self.new("ShaderNodeVectorTransform")
+            node.vector_type = "VECTOR"
+            node.convert_from, node.convert_to = "OBJECT", "WORLD"
+            self.feed(node.inputs[0], Val(3, self.new("ShaderNodeTexCoord").outputs["Object"]))
+            return Val(4, self.space(Val(3, node.outputs[0]), to_game=True, point=True).sock, w=Val.of(1.0))
+        if standard and name == "aTangent1":
+            self.warn("aTangent1 (a second tangent) has no standard source; using 0")
+            return Val.of(0.0, 0.0, 0.0, 0.0)
         if name in ("aTexCoord0", "aTexCoord1", "aTexCoord2", "aPosition"):
             return Val(4, self.attribute(name).outputs["Vector"], w=Val.of(1.0))
         if name == "aTangent1":
@@ -757,10 +852,10 @@ CHANNEL_AOVS = {
 }
 
 
-def build_group(name, package, program, material, base_dir, report, lighting_empty=None):
+def build_group(name, package, program, material, base_dir, report, lighting_empty=None, inputs=None):
     """The node group computing one material's channels from its program, with its cMat values as inputs."""
     group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-    builder = MaterialBuilder(group, package, program, material, base_dir, report, lighting_empty)
+    builder = MaterialBuilder(group, package, program, material, base_dir, report, lighting_empty, inputs)
     values = builder.build()
 
     outputs = [(key, label, kind) for key, label, kind in CHANNELS if key in program["channels"]]
@@ -789,13 +884,13 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
     return group, builder.parameters
 
 
-def build_material(name, package, program, material, base_dir, report, lighting_empty=None, role="actor"):
+def build_material(name, package, program, material, base_dir, report, lighting_empty=None, role="actor", inputs=None):
     """A Blender material showing the light buffer as the studio's Cafe Shader Studio view does: the material's group
     (its parameters editable on the group node), an Emission of its light buffer, the alpha test, and one AOV per
     channel (smo_lightBuf, smo_baseColor, ...). Under stage lighting, actors' opaque materials add the deferred sun
     (lighting_empty turns it) and mark the smo_fog AOV; fog and the HDR compose follow in the compositor
     (compositor.py). A sky (role "sky") gets neither, as the studio draws it outside the G-buffer."""
-    group, _ = build_group(f"SMO {name}", package, program, material, base_dir, report, lighting_empty)
+    group, _ = build_group(f"SMO {name}", package, program, material, base_dir, report, lighting_empty, inputs)
     mat = bpy.data.materials.new(name)
     if bpy.app.version < (5, 0, 0):
         mat.use_nodes = True  # always on (and deprecated) from 5.0

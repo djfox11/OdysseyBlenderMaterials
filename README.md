@@ -56,7 +56,7 @@ dotnet test
 ## Exporting an actor and importing it in Blender
 
 ```powershell
-dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>]] [--action <name>] [--frame <n>] [--camera studio.json]
+dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>]] [--action <name>] [--frame <n>] [--camera studio.json] [--no-meshes]
 ```
 
 writes `package.json`, `mesh.bin`, textures and lighting images. Install `blender/smo_materials` as an extension
@@ -86,6 +86,25 @@ faster than the default.
 
 With stage lighting the import adds an **SMO Lighting** empty. Rotate it (Z by default; unlock X and Y to tilt) to turn
 the stage lighting and sky around the actor; it can be keyframed. The arrow under it shows where the sun is.
+
+## Materials on another importer's meshes
+
+```powershell
+dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo-materials --lighting CapWorldHomeStage/0 --no-meshes
+```
+
+writes the actor's materials, textures and lighting (and the sky) without its meshes. In Blender, select meshes made by
+another importer and use **Object › Apply SMO Materials** on that `package.json`: material slots named like the
+package's materials (`BodyMT`, `BodyMT.001`…) get them, rebuilt to read the meshes' own data, so armature deformation
+and edits carry through:
+
+- **Game Unit:** Blender units per game unit (the game measures in centimetres; 0.01 for meshes scaled to metres).
+- **UV Maps:** the meshes' UV maps for the game's UV sets 0, 1, 2 (default `UVMap`).
+- **Colour Attribute:** the vertex colours (empty: the active one).
+
+Normals come from the meshes' (custom split) normals and tangents from Blender's MikkTSpace on the first UV map, which
+matches the game's: Kuribo rebuilt this way (Z-up, scaled to 0.01, standard UV maps and colours) is within 1.23/255 of
+the studio, against 1.22 with our own import.
 
 ## Checking against Odyssey Particle Studio
 
