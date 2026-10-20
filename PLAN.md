@@ -467,8 +467,27 @@ Still open:
    - **Name matching takes the first variant:** a material name with several variants in the package (skin counts,
      several archives) takes the first, and the apply reports it.
 4. ✅ **Translucency:** fog and compose for the whole frame: done with the compositor stage (step 2).
-5. **Packaging:** a self-contained exe, an OpenGL 4.5 check, a versioned cache, and a licence audit (the Toolkit is
-   GPL-2.0-or-later).
+5. ✅ **Packaging** (2026-10-20):
+   - **`smo-materials.exe`** (tools/SmoMaterials): self-contained, single-file, compressed, 41 MB, the Cafe Shader
+     Studio cube resources inside. Commands `export`, `check-gl` and `version`; `--json` gives a status line; exit
+     codes 0 / 1 / 2 / 3 (no OpenGL 4.5).
+   - **Multi-archive export:** several archives into one package, sharing one lighting bake and de-duplicating
+     programs and textures. Archives or materials that fail are skipped and listed (`skipped`).
+   - **Cache:** a key over tool, format, romfs, archives and options is stored in package.json; a match is kept
+     unless `--force`.
+   - **Checked** from a folder holding only the exe: Cap Kingdom ground + Kuribo + a missing archive with stage
+     lighting and `--no-meshes` took 13 s (20 materials, the missing one listed); the same call again was cached in
+     0.1 s; a `css` export worked; `check-gl` reported OpenGL 4.5 on the RTX 5070.
+   - **OpenGL:** `LightingBake` raises `OpenGLUnavailableException` (no 4.5 context, or an older version) with
+     what was found and the `css` alternative, instead of a crash.
+   - **Format 2:** programs keyed as strings; mesh roles, `shaderArchive`, `actors`, `skipped`, `cacheKey` and
+     `exporter`. The extension reads formats 1–2 and asks for an update on newer ones.
+     - **Archive-aware apply:** an object's `smo_archive` property limits matching to that archive's materials.
+   - **Licences:** everything third-party in the exe is MIT (BCnEncoder.Net: MIT or Unlicense), listed with
+     copyrights in THIRD_PARTY_NOTICES.md, which ships with the exe.
+     - The Syroot DLLs ship without a licence text: their upstream projects are MIT, to confirm.
+     - Our code and the studio's libraries have no licence chosen yet; the extension's manifest says
+       GPL-3.0-or-later. The Toolkit is GPL-2.0-or-later.
 6. The Toolkit adapter, when the user says go.
 
 ### Model sweep (2026-10-20)

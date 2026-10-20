@@ -11,6 +11,12 @@ using Vector3 = System.Numerics.Vector3;
 
 namespace OdysseyBlenderMaterials.Export;
 
+/// <summary>
+/// Stage lighting needs an OpenGL 4.5 context (the bake runs Odyssey Particle Studio's renderer); thrown when there isn't
+/// one, with what was found. Cafe Shader Studio lighting ("css") needs no GPU.
+/// </summary>
+public sealed class OpenGLUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+
 /// <summary>A material category's baked light: composed cube mips (RGBA8, HDR in alpha) and sphere map mips (HDR floats).</summary>
 public sealed record CategoryLight(string Category, IReadOnlyList<byte[][]>? CubeMips, int CubeSize, IReadOnlyList<float[]>? SphereMips, int SphereSize);
 
@@ -47,12 +53,57 @@ public sealed class BakedLighting
 /// </summary>
 public static class LightingBake
 {
-    public static BakedLighting Bake(GameRomFs romFs, string stage, int areaIndex, IReadOnlyCollection<string> categories, TextWriter log)
+    /// <summary>
+    /// Opens the hidden OpenGL 4.5 window the bake renders in, or throws <see cref="OpenGLUnavailableException"/>
+    /// (no context, or an older version than 4.5).
+    /// </summary>
+    private static GameWindow OpenContext()
     {
-        using var window = new GameWindow(64, 64, new GraphicsMode(new ColorFormat(32), 24, 8, 0), "OdysseyBlenderMaterials bake",
-            GameWindowFlags.Default, DisplayDevice.Default, 4, 5, GraphicsContextFlags.Default);
+        GameWindow window;
+        try
+        {
+            window = new GameWindow(64, 64, new GraphicsMode(new ColorFormat(32), 24, 8, 0), "OdysseyBlenderMaterials bake",
+                GameWindowFlags.Default, DisplayDevice.Default, 4, 5, GraphicsContextFlags.Default);
+        }
+        catch (Exception ex)
+        {
+            throw new OpenGLUnavailableException(
+                "Stage lighting needs OpenGL 4.5, and no OpenGL 4.5 context could be created (" + ex.Message + "). " +
+                "Update the graphics driver, or export with Cafe Shader Studio lighting (css), which needs no GPU.", ex);
+        }
         window.Visible = false;
         window.MakeCurrent();
+        int major = GL.GetInteger(GetPName.MajorVersion), minor = GL.GetInteger(GetPName.MinorVersion);
+        if (major < 4 || (major == 4 && minor < 5))
+        {
+            string version = GL.GetString(StringName.Version);
+            window.Dispose();
+            throw new OpenGLUnavailableException(
+                $"Stage lighting needs OpenGL 4.5; this driver gives {version}. Update the graphics driver, or export with " +
+                "Cafe Shader Studio lighting (css), which needs no GPU.");
+        }
+        return window;
+    }
+
+    /// <summary>Whether stage lighting can be baked here: the OpenGL version and renderer, or the reason it can't.</summary>
+    public static bool CheckOpenGL(out string description)
+    {
+        try
+        {
+            using var window = OpenContext();
+            description = $"OpenGL {GL.GetString(StringName.Version)} on {GL.GetString(StringName.Renderer)} ({GL.GetString(StringName.Vendor)})";
+            return true;
+        }
+        catch (OpenGLUnavailableException ex)
+        {
+            description = ex.Message;
+            return false;
+        }
+    }
+
+    public static BakedLighting Bake(GameRomFs romFs, string stage, int areaIndex, IReadOnlyCollection<string> categories, TextWriter log)
+    {
+        using var window = OpenContext();
 
         var notes = new List<string>();
         var graphics = GraphicsLibrary.Load(romFs);

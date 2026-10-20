@@ -15,7 +15,8 @@ public sealed record PackageCamera(Matrix4x4 View, Matrix4x4 Projection, float N
 
 public sealed class PackageOptions
 {
-    public required string ActorArchive { get; init; }
+    /// <summary>The ObjectData archives to export: one actor, or every model of a stage sharing one lighting bake.</summary>
+    public required IReadOnlyList<string> ActorArchives { get; init; }
     public required string OutputDirectory { get; init; }
     public string? Action { get; init; }
     public float Frame { get; init; }
@@ -40,6 +41,9 @@ public sealed class PackageOptions
     /// (the extension's Apply SMO Materials); the sky's meshes are still written.
     /// </summary>
     public bool Meshes { get; init; } = true;
+
+    /// <summary>Stored in package.json (cacheKey): a later run with the same key can keep the package as it is.</summary>
+    public string? CacheKey { get; init; }
 }
 
 /// <summary>
@@ -51,18 +55,42 @@ public sealed class PackageOptions
 /// </summary>
 public static class PackageExporter
 {
+    /// <summary>The package format: 2 keys programs as strings, has mesh roles, shaderArchive, actors and cacheKey.</summary>
+    public const int FormatVersion = 2;
+
     public static void Export(GameRomFs romFs, PackageOptions options, TextWriter log)
     {
         string root = options.OutputDirectory;
         Directory.CreateDirectory(Path.Combine(root, "textures"));
         Directory.CreateDirectory(Path.Combine(root, "lighting"));
 
-        var actor = ActorLoader.Load(romFs, EffectDatabase.Empty, options.ActorArchive);
-        string? action = options.Action ?? MeshExport.DefaultAction(actor);
-        var meshes = MeshExport.Pose(actor, action, options.Frame);
-        log.WriteLine($"{actor.Name}: {meshes.Count} visible meshes, action {action ?? "(none)"} frame {options.Frame}");
+        // Each actor posed at its default (or the given) action; an archive that can't be loaded or posed is skipped
+        // and reported, so one odd model doesn't stop a stage.
+        var meshes = new List<PosedMesh>();
+        var actors = new JsonArray();
+        var skipped = new JsonArray();
+        string? action = options.Action;
+        foreach (string archive in options.ActorArchives)
+        {
+            try
+            {
+                var actor = ActorLoader.Load(romFs, EffectDatabase.Empty, archive);
+                string? actorAction = options.Action ?? MeshExport.DefaultAction(actor);
+                var posed = MeshExport.Pose(actor, actorAction, options.Frame);
+                meshes.AddRange(posed);
+                actors.Add(new JsonObject { ["archive"] = actor.Name, ["action"] = actorAction, ["meshes"] = posed.Count });
+                action ??= actorAction;
+                log.WriteLine($"{actor.Name}: {posed.Count} visible meshes, action {actorAction ?? "(none)"} frame {options.Frame}");
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or KeyNotFoundException)
+            {
+                skipped.Add(new JsonObject { ["archive"] = archive, ["error"] = ex.Message });
+                log.WriteLine($"{archive}: skipped ({ex.Message})");
+            }
+        }
 
-        var camera = options.Camera ?? DefaultCamera(meshes, 1280, 960);
+        var camera = options.Camera ?? (meshes.Count > 0 ? DefaultCamera(meshes, 1280, 960)
+            : new PackageCamera(Matrix4x4.Identity, Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4, 4 / 3f, 1, 10000), 1, 10000, 1280, 960));
         var categories = meshes.Select(m => m.Owner.MaterialCategory).Distinct().ToList();
         BakedLighting? baked = null;
         if (!options.Lighting.Equals("css", StringComparison.OrdinalIgnoreCase))
@@ -99,6 +127,7 @@ public static class PackageExporter
         var materials = new JsonObject();
         var programs = new JsonObject();
         var meshList = new JsonArray();
+        var failed = new Dictionary<string, string>(StringComparer.Ordinal);
 
         using var binary = new BinaryWriter(File.Create(Path.Combine(root, "mesh.bin")));
         void ExportMeshes(IEnumerable<PosedMesh> posed, string role)
@@ -106,9 +135,19 @@ public static class PackageExporter
             foreach (var mesh in posed)
             {
                 string key = $"{mesh.Owner.ArchiveName}/{mesh.Material.Name}/{mesh.SkinCount}";
-                if (!materials.ContainsKey(key))
-                    materials[key] = ExportMaterial(mesh, shaders, engine, WriteTexture, programs, log);
-                if (role == "actor" && !options.Meshes)
+                if (!materials.ContainsKey(key) && !failed.ContainsKey(key))
+                {
+                    try
+                    {
+                        materials[key] = ExportMaterial(mesh, shaders, engine, WriteTexture, programs, log);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or InvalidOperationException)
+                    {
+                        failed[key] = ex.Message;
+                        log.WriteLine($"  material {key}: skipped ({ex.Message})");
+                    }
+                }
+                if (failed.ContainsKey(key) || (role == "actor" && !options.Meshes))
                     continue;
 
                 var attributes = new JsonObject();
@@ -148,8 +187,14 @@ public static class PackageExporter
         var package = new JsonObject
         {
             ["format"] = "smo-blender-package",
-            ["version"] = 1,
-            ["actor"] = actor.Name,
+            ["version"] = FormatVersion,
+            ["exporter"] = typeof(PackageExporter).Assembly.GetName().Version?.ToString(),
+            ["cacheKey"] = options.CacheKey,
+            ["actor"] = options.ActorArchives.Count == 1 ? options.ActorArchives[0] : $"{options.ActorArchives[0]} and {options.ActorArchives.Count - 1} more",
+            ["actors"] = actors,
+            ["skipped"] = skipped.Count > 0 || failed.Count > 0
+                ? new JsonArray(skipped.Concat(failed.Select(f => (JsonNode)new JsonObject { ["material"] = f.Key, ["error"] = f.Value })).Select(n => n!.DeepClone()).ToArray())
+                : null,
             ["action"] = action,
             ["frame"] = options.Frame,
             ["lighting"] = baked != null ? "stage" : "css",

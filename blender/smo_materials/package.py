@@ -17,16 +17,32 @@ from . import compositor, graph, groups
 # rotation; the materials work in game world space from Blender world space (groups.game_space).
 GAME_TO_BLENDER = Matrix.Rotation(math.radians(90), 4, "X")
 
+# Package formats this version reads (smo-materials / BlenderExport write the newest).
+FORMAT_VERSIONS = (1, 2)
+# An object's archive (custom property): apply() matches its slots only against that archive's materials.
+ARCHIVE_PROPERTY = "smo_archive"
+
 ATTRIBUTE_TYPES = {1: "FLOAT", 2: "FLOAT2", 3: "FLOAT_VECTOR", 4: "FLOAT_COLOR"}
+
+
+def read_package(path):
+    """package.json, checked: an SMO package in a format this add-on reads."""
+    package = json.loads(Path(path).read_text(encoding="utf-8"))
+    if package.get("format") != "smo-blender-package":
+        raise ValueError(f"{path} is not an SMO Blender package")
+    version = package.get("version", 1)
+    if version not in FORMAT_VERSIONS:
+        newer = version > max(FORMAT_VERSIONS)
+        raise ValueError(f"{path} is package format {version}; this add-on reads formats {FORMAT_VERSIONS[0]}–{FORMAT_VERSIONS[-1]}"
+                         + (": update the SMO Materials add-on" if newer else ": export it again"))
+    return package
 ATTRIBUTE_FIELDS = {1: "value", 2: "vector", 3: "vector", 4: "color"}
 
 
 def load(path, report=print):
     """Imports the package at path (package.json). Returns the created objects and camera."""
     path = Path(path)
-    package = json.loads(path.read_text(encoding="utf-8"))
-    if package.get("format") != "smo-blender-package":
-        raise ValueError(f"{path} is not an SMO Blender package")
+    package = read_package(path)
     base_dir = path.parent
     data = (base_dir / package["binary"]).read_bytes()
 
@@ -75,15 +91,14 @@ def load(path, report=print):
 
 
 def apply(path, objects, inputs, unit=1.0, report=print):
-    """Puts the package's materials on objects another importer made (e.g. one written with BlenderExport
+    """Puts the package's materials on objects another importer made (e.g. one written with smo-materials
     --no-meshes): each material slot whose material is named like one of the package's (Blender's .001 suffixes
-    ignored) gets that material, rebuilt to read standard data (graph.MeshInputs). unit is the meshes' Blender units per
-    game unit. Stage lighting brings the lighting empty, the sky (following the scene's camera) and the compositor
-    stage, as an import does. Returns the number of slots set."""
+    ignored) gets that material, rebuilt to read standard data (graph.MeshInputs); an object with an smo_archive custom
+    property matches only that archive's materials. unit is the meshes' Blender units per game unit. Stage lighting
+    brings the lighting empty, the sky (following the scene's camera) and the compositor stage, as an import does.
+    Returns the number of slots set."""
     path = Path(path)
-    package = json.loads(path.read_text(encoding="utf-8"))
-    if package.get("format") != "smo-blender-package":
-        raise ValueError(f"{path} is not an SMO Blender package")
+    package = read_package(path)
     base_dir = path.parent
     scene = bpy.context.scene
     scene[groups.UNIT_PROPERTY] = float(unit)
@@ -109,8 +124,12 @@ def apply(path, objects, inputs, unit=1.0, report=print):
         for slot in obj.material_slots:
             if slot.material is None:
                 continue
-            name = slot.material.get("smo_source_name") or re.sub(r"\.\d{3}$", "", slot.material.name)
-            keys = by_name.get(name)
+            source = slot.material.get("smo_source_name") or re.sub(r"\.\d{3}$", "", slot.material.name)
+            keys = by_name.get(source)
+            archive = obj.get(ARCHIVE_PROPERTY)
+            name = f"{archive}/{source}" if archive else source  # as reported
+            if keys and archive:  # a stage package has many models' materials: only this object's archive's
+                keys = [k for k in keys if package["materials"][k]["archive"] == archive] or None
             if not keys:
                 missing.add(name)
                 continue
@@ -123,7 +142,7 @@ def apply(path, objects, inputs, unit=1.0, report=print):
                 program = package["programs"][str(material["program"])]
                 built[key] = graph.build_material(f"{material['archive']} {material['name']}", package, program, material,
                                                   base_dir, report, lighting, "actor", inputs)
-                built[key]["smo_source_name"] = name
+                built[key]["smo_source_name"] = source
             slot.material = built[key]
             applied += 1
     if missing:

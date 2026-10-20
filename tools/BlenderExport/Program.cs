@@ -20,7 +20,7 @@ string css = Option("--css") ?? Assembly.GetExecutingAssembly().GetCustomAttribu
     .First(a => a.Key == "CafeShaderStudio").Value!;
 PackageExporter.Export(romFs, new PackageOptions
 {
-    ActorArchive = args[1],
+    ActorArchives = args[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
     OutputDirectory = Path.GetFullPath(args[2]),
     Action = Option("--action"),
     Frame = Option("--frame") is { } f ? float.Parse(f, CultureInfo.InvariantCulture) : 0,
