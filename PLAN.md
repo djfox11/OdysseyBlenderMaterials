@@ -361,19 +361,71 @@ importer (BFRES/BNTX in Python, rigs, animation, stages); this project supplies 
    `GAME_UNIT_SCALE`), the cache-builder button, and replacing `stage_lighting.py`.
 
 Still open:
-- Translucent materials under stage lighting: the game fogs and composes the whole frame, so per-material fog and
-  compose are only right for opaque ones. A compositor variant is the likely fix.
+- ~~Translucent materials under stage lighting~~: fog and compose now run in the compositor (below).
 - Shadows (`DepthShadow`).
-- Height fog uses object-space height, so it doesn't follow a tilted actor.
+- ~~Height fog uses object-space height~~: the compositor's height fog uses world height.
 - Displacement and animation.
 
 ### Before the Toolkit (decided 2026-10-20, stage map models in scope)
 
 1. ✅ **Model sweep** (below).
-2. **Stage-scale performance:** compile time, and the texture budget per material (see the sweep's findings).
+2. ✅ **Stage-scale performance, first pass** (2026-10-20):
+   - **Mip atlases:** each light cube, sphere map and sky cube is now one image, built at import from the package's
+     mips and saved next to them as `<name>_atlas.png/.exr`. Only the two mips the LOD falls between are fetched.
+     - Mip m is (W, H)·2^−m texels starting H·(2 − 2^(1−m)) rows up, wrapped or clamped in texel space.
+     - Sizes are rounded to whole texels: the GPU's `pow` is approximate, and 256.00002 left the seam column
+       unwrapped, which showed as dark lines along the model's contours.
+     - **Result:** identical to the per-mip chain (0 difference with LOD varying per pixel and across the seam, on
+       4.5.5 and 5.2); parity unchanged.
+     - The lighting chain's texture bindings drop from 18 to 4 under Cap Kingdom's lighting (EEVEE's limit is about
+       29 per material).
+   - **Where compile time goes**, measured with every shader forced to compile fresh (the NVIDIA disk cache ignores
+     `__GL_SHADER_DISK_CACHE` on Windows, so each material got a unique dummy node chain):
+     - an empty emission material: 0.22 s;
+     - the material group alone: 0.92 s;
+     - plus the stage chain (sun, fog, display, lighting frame): 1.92 s;
+     - shadow casting makes no difference.
+
+     The atlas didn't change compile time (40 programs: 2.40 s vs 2.43 s). **The stage chain is half of every
+     material's compile**, the same in all of them: moving it to the compositor, once per frame, is the structural
+     fix, and it is also the translucency fix (step 4).
+   - **Parallel compilation:** Preferences › System › Shader Compilation. One render of 24 fresh materials:
+     - 1 worker: 59 s;
+     - default (0 = automatic): 26.7 s;
+     - 8 threads: 18.8 s;
+     - 16 threads, or subprocesses: 20–23 s (no better).
+
+     Repeat imports reuse the driver's shader cache: about 0.15 s per material.
+   - ✅ **Fog and display in the compositor** (2026-10-20). This is also step 4's translucency fix.
+     - **Materials** output the raw light buffer, adding the deferred sun for opaque actor materials, and mark fog
+       with a white `smo_fog` colour AOV.
+     - **One compositor group, `SMO Stage (<stage> <area>)`**, between Render Layers and the output:
+       - distance fog by the Depth pass and height fog by the Position pass's Z (so height fog now follows world
+         height);
+       - the sky tint, in the view direction (Position − camera, camera driven and retargeted to the active
+         camera), turned into the lighting frame by nine driven rotation values (simple expressions, no auto-run);
+       - then exposure, the tone curve, the colour-correction LUT and the cartoon step, over the whole frame after
+         translucent surfaces blend in, as the game composes;
+       - alpha kept.
+     - **Version differences:** built from 4.5's compositor nodes or 5.x's shared Math/XYZ nodes; textures read with
+       Map UV at texel centres (exact nearest texels on both, checked), bilinear in nodes. The import turns on the
+       viewport compositor.
+     - **Checked:** the user confirmed that the viewport compositor sees AOVs, Depth and Normal in 4.5.5. Parity is
+       unchanged:
+       - 4.5.5: CSS 1.10, Cap 1.56 (sky 1.04, with the sky-tinted fog), City 1.22 (sky 0.33);
+       - 5.2: 1.07 / 1.51 / 1.19.
+     - **Blender 5 quirks found:**
+       - an AOV fed by an unlinked default isn't written;
+       - a value AOV stops being written once a colour AOV is added after the materials exist (5.1 and 5.2; colour
+         AOVs are unaffected, hence the colour mask).
+     - **Compile time:** one render of 40 fresh materials took 104.0 s and 105.6 s before (fog and display in every
+       material) and 55.6 s after: about 1.9× faster. That's one run of the new code; the second was stopped when
+       the system ran low on memory.
+     - Translucent pixels over fogged opaque ones get the fog's tint on the translucent layer too (the game fogs
+       before blending them); a small approximation.
 3. **Materials separate from our meshes:** a material and lighting cache, and an input adapter reading standard Blender
    data (UVs, colour attributes, split normals, deformed normals and tangents); the game's tangents vs MikkTSpace.
-4. **Translucency:** fog and compose for the whole frame.
+4. ✅ **Translucency:** fog and compose for the whole frame: done with the compositor stage (step 2).
 5. **Packaging:** a self-contained exe, an OpenGL 4.5 check, a versioned cache, and a licence audit (the Toolkit is
    GPL-2.0-or-later).
 6. The Toolkit adapter, when the user says go.
@@ -429,8 +481,8 @@ package's meshes use. Translucent materials: 1,307.
 - **Texture budget:** EEVEE fails a material at about 29 distinct images (32 GPU samplers, some reserved). The stage
   chain takes 18 under Cap Kingdom's lighting (light cube 6, sphere 2, LUT 1, sky cube 9). No program exceeded it,
   but the margin is small.
-- **Next:** a mip atlas per cube or sphere and sampling only the two mips the LOD selects. That gives 1 image instead
-  of 6 or 9, and 8 fetches instead of 24.
+- The mip atlas followed (step 2 above). It fixed the texture budget but not compile time: that measurement wasn't
+  controlled for the driver's shader cache. The stage chain is the larger cost.
 
 Map parts can't be compared with the studio (its actor view only lists actors with effect tables), so they're checked
 by import and render (CapWorldHomeGround000, CityWorldHomeFence001, SeaWorldHomeSeaLine001, WorldWarpHole,

@@ -22,10 +22,16 @@ class SMO_OT_import_package(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         messages = []
         try:
-            objects, _, _ = package.load(self.filepath, report=messages.append)
+            objects, _, data = package.load(self.filepath, report=messages.append)
         except (OSError, ValueError, KeyError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        if data.get("lightingInfo") and context.screen is not None:
+            # Stage fog and tone mapping run in the compositor: show it in Rendered viewports too.
+            for area in context.screen.areas:
+                for space in area.spaces:
+                    if space.type == "VIEW_3D" and hasattr(space.shading, "use_compositor"):
+                        space.shading.use_compositor = "ALWAYS"
         for message in messages:
             self.report({"WARNING"}, message)
         self.report({"INFO"}, f"Imported {len(objects)} meshes")

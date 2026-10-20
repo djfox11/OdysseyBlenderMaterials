@@ -3,12 +3,16 @@
 Both samplers take an explicit LOD (as the shader's textureLod) and filter each mip bilinearly in nodes from four
 nearest-texel fetches, so the GPU never picks a mip from screen derivatives: the explicit LOD is the only one, and an
 equirect seam (where u wraps from 1 to 0) can't drop a row of pixels to the smallest mip. Neighbouring mips blend by
-LOD, as trilinear textureLod does. Image Texture nodes keep alpha, which holds the cube's HDR scale.
+LOD, as trilinear textureLod does. The mips are packed into one atlas image, and only the two mips the LOD falls
+between are fetched: one texture binding and 8 fetches per sampler, whatever the chain's length (which keeps EEVEE's
+compile time and texture budget down). Image Texture nodes keep alpha, which holds the cube's HDR scale.
 """
 
 import math
+from pathlib import Path
 
 import bpy
+import numpy as np
 
 
 class _GroupBuilder:
@@ -80,6 +84,66 @@ class _GroupBuilder:
                                  self.lerp_scalar(samples[2].outputs["Alpha"], samples[3].outputs["Alpha"], fx, 1100, top - 450), fy, 1400, top - 300)
         return color, alpha
 
+    def atlas_bilinear(self, atlas, base_width, base_height, u, v, mip, wrap_u, top):
+        """bilinear() on mip `mip` (a socket) of a mip atlas: mip m is (W, H)·2^−m texels, its rows starting at
+        H·(2 − 2^(1−m)) from the bottom. u wraps within the mip (or clamps), v clamps; the four fetches are nearest
+        texels of the atlas, so its mips never bleed into each other. Returns (color, alpha) sockets."""
+        atlas_width, atlas_height = atlas.size
+        # Sizes and offset rounded to whole texels: the GPU's pow() is approximate (256.00002 would leave column 256
+        # unwrapped, one past the mip).
+        scale = self.math("POWER", 0.5, mip, None, -300, top)
+        width = self.math("ROUND", self.math("MULTIPLY", scale, float(base_width), None, -150, top), None, None, -50, top)
+        height = self.math("ROUND", self.math("MULTIPLY", scale, float(base_height), None, -150, top - 60), None, None, -50, top - 60)
+        offset = self.math("ROUND", self.math("MULTIPLY", self.math("SUBTRACT", 2.0, self.math("MULTIPLY", scale, 2.0, None, -150, top - 120), None, 0, top - 120),
+                                              float(base_height), None, 150, top - 120), None, None, 250, top - 120)
+        last_x = self.math("SUBTRACT", width, 1.0, None, 0, top)
+        last_y = self.math("SUBTRACT", height, 1.0, None, 0, top - 60)
+        # Texel space, as bilinear(): t = uv · size − 0.5, v (and u when not wrapping) kept to the first and last texels.
+        tx = self.math("MULTIPLY_ADD", u, width, -0.5, 150, top)
+        if not wrap_u:
+            tx = self.math("MINIMUM", self.math("MAXIMUM", tx, 0.0, None, 300, top + 60), last_x, None, 450, top + 60)
+        ty = self.math("MINIMUM", self.math("MAXIMUM", self.math("MULTIPLY_ADD", v, height, -0.5, 150, top - 60), 0.0, None, 300, top - 60),
+                       last_y, None, 450, top - 60)
+        x0 = self.math("FLOOR", tx, None, None, 600, top)
+        y0 = self.math("FLOOR", ty, None, None, 600, top - 60)
+        fx = self.math("SUBTRACT", tx, x0, None, 750, top)
+        fy = self.math("SUBTRACT", ty, y0, None, 750, top - 60)
+        x1 = self.math("ADD", x0, 1.0, None, 750, top - 120)
+        if wrap_u:
+            x0 = self.math("WRAP", x0, width, 0.0, 900, top)
+            x1 = self.math("WRAP", x1, width, 0.0, 900, top - 120)
+        else:
+            x1 = self.math("MINIMUM", x1, last_x, None, 900, top - 120)
+        y1 = self.math("MINIMUM", self.math("ADD", y0, 1.0, None, 750, top - 180), last_y, None, 900, top - 180)
+        samples = []
+        for k, (x, y) in enumerate(((x0, y0), (x1, y0), (x0, y1), (x1, y1))):
+            sx = self.math("DIVIDE", self.math("ADD", x, 0.5, None, 1050, top - k * 100), float(atlas_width), None, 1200, top - k * 100)
+            sy = self.math("DIVIDE", self.math("ADD", self.math("ADD", y, offset, None, 1050, top - 50 - k * 100), 0.5, None, 1100, top - 50 - k * 100),
+                           float(atlas_height), None, 1200, top - 50 - k * 100)
+            tex = self.nodes.new("ShaderNodeTexImage")
+            tex.image = atlas
+            tex.interpolation = "Closest"
+            tex.extension = "EXTEND"
+            tex.location = (1500, top - k * 200)
+            self.links.new(self.combine(sx, sy, 1350, top - k * 200), tex.inputs["Vector"])
+            samples.append(tex)
+        color = self.lerp(self.lerp(samples[0].outputs["Color"], samples[1].outputs["Color"], fx, 1750, top),
+                          self.lerp(samples[2].outputs["Color"], samples[3].outputs["Color"], fx, 1750, top - 150), fy, 2050, top)
+        alpha = self.lerp_scalar(self.lerp_scalar(samples[0].outputs["Alpha"], samples[1].outputs["Alpha"], fx, 1750, top - 300),
+                                 self.lerp_scalar(samples[2].outputs["Alpha"], samples[3].outputs["Alpha"], fx, 1750, top - 450), fy, 2050, top - 300)
+        return color, alpha
+
+    def atlas_chain(self, atlas, base_size, mips, u, v, lod_socket, wrap_u):
+        """mip_chain() from a mip atlas: only the two mips the LOD falls between are fetched (the others' weights are
+        0): floor(lod) and the next, blended by fract(lod). Returns (color, alpha)."""
+        lod = self.math("MINIMUM", self.math("MAXIMUM", lod_socket, 0.0, None, -900, -400), float(mips - 1), None, -750, -400)
+        low = self.math("FLOOR", lod, None, None, -600, -400)
+        high = self.math("MINIMUM", self.math("ADD", low, 1.0, None, -600, -500), float(mips - 1), None, -450, -500)
+        blend = self.math("SUBTRACT", lod, low, None, -450, -400)
+        color0, alpha0 = self.atlas_bilinear(atlas, *base_size, u, v, low, wrap_u, 600)
+        color1, alpha1 = self.atlas_bilinear(atlas, *base_size, u, v, high, wrap_u, -400)
+        return self.lerp(color0, color1, blend, 2400, 300), self.lerp_scalar(alpha0, alpha1, blend, 2400, 0)
+
     def mip_chain(self, images, u, v, lod_socket, wrap_u):
         """Sum over mips of bilinear(mip) * max(0, 1 - |lod - mip|), LOD clamped to the chain. Returns (color, alpha)."""
         lod = self.math("MINIMUM", self.math("MAXIMUM", lod_socket, 0.0, None, -500, -400), float(len(images) - 1), None, -350, -400)
@@ -97,6 +161,53 @@ class _GroupBuilder:
                 color_sum = self.vector("ADD", color_sum, scaled, 1950, top)
                 alpha_sum = self.math("ADD", alpha_sum, alpha, None, 1950, top - 300)
         return color_sum, alpha_sum
+
+
+def mip_atlas(images):
+    """A mip chain as one image, mip m's rows above mip m − 1's (from the bottom), left-aligned: one texture binding
+    instead of one per mip (EEVEE allows about 29 per material). Written next to mip 0 as <name>_atlas.png / .exr and
+    loaded from there (rebuilt when older than the mips), so it saves with the .blend like the other package images.
+    None when the chain doesn't halve exactly."""
+    width, height = images[0].size
+    if any(tuple(im.size) != (max(1, width >> m), max(1, height >> m)) for m, im in enumerate(images)) or height >> (len(images) - 1) == 0:
+        return None
+    source = Path(bpy.path.abspath(images[0].filepath))
+    is_float = images[0].is_float
+    path = source.with_name(source.stem.rsplit("_mip", 1)[0] + "_atlas" + (".exr" if is_float else ".png"))
+    newest = max(Path(bpy.path.abspath(im.filepath)).stat().st_mtime for im in images)
+    if not path.exists() or path.stat().st_mtime < newest:
+        rows = 2 * height  # the mips take H·(2 − 2^(1−n)); padded to 2H, a power of two when the mips are
+        buffer = np.zeros((rows, width, 4), np.float32)
+        row = 0
+        for im in images:
+            w, h = im.size
+            pixels = np.empty(w * h * 4, np.float32)
+            im.pixels.foreach_get(pixels)
+            buffer[row:row + h, :w] = pixels.reshape(h, w, 4)
+            row += h
+        atlas = bpy.data.images.new(path.stem, width, rows, alpha=True, float_buffer=is_float)
+        atlas.colorspace_settings.name = "Non-Color"
+        atlas.alpha_mode = "CHANNEL_PACKED"
+        atlas.pixels.foreach_set(buffer.ravel())
+        atlas.filepath_raw = str(path)
+        atlas.file_format = "OPEN_EXR" if is_float else "PNG"
+        if is_float:
+            atlas.use_half_precision = False
+        atlas.save()
+        bpy.data.images.remove(atlas)
+    atlas = bpy.data.images.load(str(path), check_existing=True)
+    atlas.colorspace_settings.name = "Non-Color"
+    atlas.alpha_mode = "CHANNEL_PACKED"
+    return atlas
+
+
+def _sample_mips(builder, images, u, v, lod, wrap_u):
+    """The mip chain's sample at an explicit LOD: from its atlas (8 fetches, one image), or mip by mip when it has no
+    atlas (4 fetches and one image per mip)."""
+    atlas = mip_atlas(images)
+    if atlas is None:
+        return builder.mip_chain(images, u, v, lod, wrap_u)
+    return builder.atlas_chain(atlas, images[0].size[:], len(images), u, v, lod, wrap_u)
 
 
 def _new_group(name, input_kind):
@@ -129,7 +240,7 @@ def cube_sampler(name, images):
                1 / (2 * math.pi), 0.5, -500, 150)
     xy = b.math("SQRT", b.math("ADD", b.math("MULTIPLY", x, x, None, -800, -50), b.math("MULTIPLY", y, y, None, -800, -150), None, -650, -100), None, None, -500, -100)
     v = b.math("MULTIPLY_ADD", b.math("ARCTAN2", z, xy, None, -350, -100), 1 / math.pi, 0.5, -200, -100)
-    color, alpha = b.mip_chain(images, u, v, inputs.outputs["LOD"], wrap_u=True)
+    color, alpha = _sample_mips(b, images, u, v, inputs.outputs["LOD"], wrap_u=True)
     group.links.new(color, outputs.inputs["Color"])
     group.links.new(alpha, outputs.inputs["Alpha"])
     return group
@@ -280,268 +391,6 @@ def deferred_sun(name="SMO Deferred Sun"):
     return group
 
 
-def _value(nodes, label, value, x, y):
-    """A labelled Value node: a parameter shared by every material using the group."""
-    node = nodes.new("ShaderNodeValue")
-    node.label = label
-    node.outputs[0].default_value = value
-    node.location = (x, y)
-    return node.outputs[0]
-
-
-def _rgb(nodes, label, colour, x, y):
-    node = nodes.new("ShaderNodeRGB")
-    node.label = label
-    node.outputs[0].default_value = tuple(colour[:3]) + (1.0,)
-    node.location = (x, y)
-    return node.outputs[0]
-
-
-def fog(name, fog_param, y_fog_param, height_fog, elevation, sky_images, empty=None):
-    """The game's fog (alRenderFog, or the same maths inside alDeferredShading), applied to a colour: distance fog
-    from the view depth, height fog from the world height (off unless enabled, as in the studio), mixed (blend type 0)
-    and tinted by the stage cube in the view direction when the preset applies the sky (turned with the lighting
-    empty, when given). Out = fog · (1 − T) + colour · T. The fog parameters are labelled Value/RGB nodes inside (shared
-    by every material of the package)."""
-    group = bpy.data.node_groups.get(name)
-    if group is not None:
-        return group
-    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-    group.interface.new_socket(name="Color", in_out="INPUT", socket_type="NodeSocketColor")
-    group.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
-    b = _GroupBuilder(group)
-    nodes, links = group.nodes, group.links
-    inputs = nodes.new("NodeGroupInput")
-    inputs.location = (-1400, 400)
-    outputs = nodes.new("NodeGroupOutput")
-    outputs.location = (1800, 0)
-
-    def vec(op, a, c=None, x=0, y=0):
-        node = nodes.new("ShaderNodeVectorMath")
-        node.operation = op
-        node.location = (x, y)
-        links.new(a, node.inputs[0])
-        if isinstance(c, tuple):
-            node.inputs[1].default_value = c
-        elif c is not None:
-            links.new(c, node.inputs[1])
-        return node.outputs[0]
-
-    def transform(socket, convert_from, convert_to, kind, x, y):
-        node = nodes.new("ShaderNodeVectorTransform")
-        node.vector_type, node.convert_from, node.convert_to = kind, convert_from, convert_to
-        node.location = (x, y)
-        links.new(socket, node.inputs[0])
-        return node.outputs[0]
-
-    def split(socket, x, y):
-        node = nodes.new("ShaderNodeSeparateXYZ")
-        node.location = (x, y)
-        links.new(socket, node.inputs[0])
-        return node.outputs
-
-    def saturate(socket, x, y):
-        out = b.math("ADD", socket, 0.0, None, x, y)
-        out.node.use_clamp = True
-        return out
-
-    def intensity(distance, slope, maximum, x, y):
-        """clamp01(clamp01(1 − 2^(−slope · 0.001 · distance)) · max)"""
-        power = b.math("MULTIPLY", distance, b.math("MULTIPLY", slope, -0.001, None, x, y - 60), None, x + 150, y)
-        return saturate(b.math("MULTIPLY", saturate(b.math("SUBTRACT", 1.0, b.math("POWER", 2.0, power, None, x + 300, y), None, x + 450, y), x + 600, y), maximum, None, x + 750, y), x + 900, y)
-
-    # Positions: world (object space = game world), Blender camera space (+Z forward), the game's view depth.
-    world = nodes.new("ShaderNodeTexCoord")
-    world.location = (-1400, 0)
-    camera_pos = transform(world.outputs["Object"], "OBJECT", "CAMERA", "POINT", -1200, 0)
-    depth = split(camera_pos, -1000, 0)[2]  # = −(GL view z)
-    height = split(world.outputs["Object"], -1000, -200)[1]
-
-    z_slope = _value(nodes, "Fog slope", fog_param["Slope"], -1000, 300)
-    z_start = _value(nodes, "Fog start", fog_param["Start"], -1000, 220)
-    z_max = _value(nodes, "Fog max", fog_param["Max"], -1000, 140)
-    z_on = _value(nodes, "Fog on (0/1)", 1.0 if fog_param["Enabled"] else 0.0, -1000, 460)
-    z_fog = b.math("MULTIPLY", intensity(b.math("SUBTRACT", depth, z_start, None, -800, 250), z_slope, z_max, -650, 250), z_on, None, 400, 250)
-
-    y_slope = _value(nodes, "Height fog slope", y_fog_param["Slope"], -1000, -350)
-    y_start = _value(nodes, "Height fog start", y_fog_param["Start"] - elevation, -1000, -430)
-    y_max = _value(nodes, "Height fog max", y_fog_param["Max"], -1000, -510)
-    y_on = _value(nodes, "Height fog on (0/1)", 1.0 if (y_fog_param["Enabled"] and height_fog) else 0.0, -1000, -590)
-    # −dot_y + (cYFogStart − 1) = (start − elevation − 1) − world height
-    y_distance = b.math("SUBTRACT", b.math("SUBTRACT", y_start, 1.0, None, -800, -400), height, None, -650, -400)
-    y_fog = b.math("MULTIPLY", intensity(y_distance, y_slope, y_max, -500, -400), y_on, None, 400, -400)
-
-    z_colour = _rgb(nodes, "Fog colour", [fog_param["Color"]["X"], fog_param["Color"]["Y"], fog_param["Color"]["Z"]], 400, 500)
-    y_colour = _rgb(nodes, "Height fog colour", [y_fog_param["Color"]["X"], y_fog_param["Color"]["Y"], y_fog_param["Color"]["Z"]], 400, 650)
-    # Blend type 0 (mix): colour by the share of each fog, transmittance (1 − Iz)(1 − Iy).
-    rate = b.math("DIVIDE", z_fog, b.math("ADD", b.math("ADD", z_fog, y_fog, None, 550, 300), 0.00001, None, 700, 300), None, 850, 300)
-    fog_colour = vec("ADD", y_colour, vec("MULTIPLY", vec("SUBTRACT", z_colour, y_colour, 700, 550), rate, 850, 550), 1000, 550)
-    transmittance = saturate(b.math("MULTIPLY", b.math("SUBTRACT", 1.0, z_fog, None, 550, 100), b.math("SUBTRACT", 1.0, y_fog, None, 550, -50), None, 700, 50), 850, 50)
-
-    if fog_param.get("ApplySky") and sky_images:
-        # The stage cube in the view direction (world), at the preset's sky mip, HDR-decoded (a⁴ · 1024).
-        direction = transform(vec("NORMALIZE", camera_pos, None, -1000, 800), "CAMERA", "OBJECT", "VECTOR", -800, 800)
-        if empty is not None:
-            frame = nodes.new("ShaderNodeGroup")
-            frame.node_tree = lighting_frame(True, empty)
-            frame.location = (-700, 950)
-            links.new(direction, frame.inputs[0])
-            direction = frame.outputs[0]
-        sky_node = nodes.new("ShaderNodeGroup")
-        sky_node.node_tree = cube_sampler(f"{name} sky", sky_images)
-        sky_node.label = "Stage cube (sky)"
-        sky_node.location = (-400, 800)
-        links.new(vec("MULTIPLY", direction, (1.0, 1.0, -1.0), -600, 800), sky_node.inputs["Vector"])
-        links.new(_value(nodes, "Sky mip", fog_param["SkyMip"], -600, 650), sky_node.inputs["LOD"])
-        scale = b.math("MULTIPLY", b.math("POWER", sky_node.outputs["Alpha"], 4.0, None, -200, 700), 1024.0, None, -50, 700)
-        sky = nodes.new("ShaderNodeVectorMath")
-        sky.operation = "SCALE"
-        sky.location = (100, 800)
-        links.new(sky_node.outputs["Color"], sky.inputs[0])
-        links.new(scale, sky.inputs["Scale"])
-        fog_colour = vec("MULTIPLY", fog_colour, sky.outputs[0], 1150, 650)
-
-    # fog · (1 − T) + colour · T
-    blend = nodes.new("ShaderNodeMix")
-    blend.data_type = "RGBA"
-    blend.location = (1400, 0)
-    links.new(transmittance, blend.inputs["Factor"])
-    sockets = {s.identifier: s for s in blend.inputs}
-    links.new(fog_colour, sockets["A_Color"])
-    links.new(inputs.outputs["Color"], sockets["B_Color"])
-    links.new(next(s for s in blend.outputs if s.identifier == "Result_Color"), outputs.inputs["Color"])
-    return group
-
-
-def display(name, tone_map, lut_image):
-    """alHdrCompose for an area preset: exposure, the tone curve (1: 1 − e^−x, 6: 1 − base^−x, 8: S-curve with the
-    preset's toe/shoulder coefficients), the colour-correction LUT (8×8×8 strip, trilinear from nearest fetches,
-    clamped as GL's sampler), and the cartoon step when the preset uses it. Outputs display-linear colour: render
-    with the Standard view transform, which clamps and sRGB-encodes as the studio does."""
-    group = bpy.data.node_groups.get(name)
-    if group is not None:
-        return group
-    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-    group.interface.new_socket(name="Color", in_out="INPUT", socket_type="NodeSocketColor")
-    group.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
-    b = _GroupBuilder(group)
-    nodes, links = group.nodes, group.links
-    inputs = nodes.new("NodeGroupInput")
-    inputs.location = (-1600, 0)
-    outputs = nodes.new("NodeGroupOutput")
-    outputs.location = (2600, 0)
-
-    exposure = _value(nodes, "Exposure", tone_map["exposure"], -1600, 200)
-    split = nodes.new("ShaderNodeSeparateXYZ")
-    split.location = (-1400, 0)
-    links.new(inputs.outputs["Color"], split.inputs[0])
-    channels = [b.math("MULTIPLY", split.outputs[i], exposure, None, -1200, 100 - i * 150) for i in range(3)]
-
-    kind = tone_map["type"]
-    toe, shoulder = tone_map["toe"], tone_map["shoulder"]
-    mapped = []
-    for i, x in enumerate(channels):
-        y = 300 - i * 400
-        if kind == 1:
-            out = b.math("SUBTRACT", 1.0, b.math("EXPONENT", b.math("MULTIPLY", x, -1.0, None, -1000, y), None, None, -850, y), None, -700, y)
-        elif kind == 6:
-            base = tone_map["powerBase"][i]
-            out = b.math("SUBTRACT", 1.0, b.math("POWER", base, b.math("MULTIPLY", x, -1.0, None, -1000, y), None, -850, y), None, -700, y)
-        else:
-            # S-curve: (a·x + b) / (c·x + d) with the toe below the crossover, the shoulder above.
-            def rational(coeff, yy):
-                return b.math("DIVIDE", b.math("MULTIPLY_ADD", x, coeff[0], coeff[2], -900, yy),
-                              b.math("MULTIPLY_ADD", x, coeff[1], coeff[3], -900, yy - 60), None, -750, yy)
-            below = b.math("LESS_THAN", x, tone_map["crossOver"], None, -900, y + 120)
-            choose = nodes.new("ShaderNodeMix")
-            choose.data_type = "FLOAT"
-            choose.location = (-550, y)
-            ids = {s.identifier: s for s in choose.inputs}
-            links.new(below, ids["Factor_Float"])
-            links.new(rational(shoulder, y - 150), ids["A_Float"])
-            links.new(rational(toe, y), ids["B_Float"])
-            out = next(s for s in choose.outputs if s.identifier == "Result_Float")
-        mapped.append(out)
-    combine = nodes.new("ShaderNodeCombineXYZ")
-    combine.location = (-300, 0)
-    for i in range(3):
-        links.new(mapped[i], combine.inputs[i])
-    colour = combine.outputs[0]
-
-    if lut_image is not None:
-        colour = _lut(b, lut_image, mapped, -100)
-
-    if tone_map["toonShadeRate"] > 0:
-        colour = _cartoon(b, colour, tone_map, 1800)
-    links.new(colour, outputs.inputs["Color"])
-    return group
-
-
-def _lut(b, image, channels, x0):
-    """GL's trilinear sample of the 8×8×8 LUT at x · 7/8 + 1/16 (clamp to edge), from the 64×8 strip: slice b at
-    x = 8b, red along x, green along y (Blender v counts rows from the bottom)."""
-    n = 8
-    texel = []
-    for i, c in enumerate(channels):
-        y = 400 - i * 300
-        coord = b.math("MULTIPLY_ADD", c, (n - 1) / n, 0.5 / n, x0, y)
-        t = b.math("MINIMUM", b.math("MAXIMUM", b.math("MULTIPLY_ADD", coord, float(n), -0.5, x0 + 150, y), 0.0, None, x0 + 300, y), float(n - 1), None, x0 + 450, y)
-        i0 = b.math("FLOOR", t, None, None, x0 + 600, y)
-        i1 = b.math("MINIMUM", b.math("ADD", i0, 1.0, None, x0 + 750, y), float(n - 1), None, x0 + 900, y)
-        texel.append((i0, i1, b.math("SUBTRACT", t, i0, None, x0 + 750, y - 80)))
-    (r0, r1, fr), (g0, g1, fg), (b0, b1, fb) = texel
-    corners = {}
-    k = 0
-    for rb, rr in ((0, r0), (1, r1)):
-        for gb, gg in ((0, g0), (1, g1)):
-            for bb, bl in ((0, b0), (1, b1)):
-                y = 600 - k * 200
-                u = b.math("DIVIDE", b.math("ADD", b.math("MULTIPLY_ADD", bl, float(n), rr, x0 + 1050, y), 0.5, None, x0 + 1200, y), float(n * n), None, x0 + 1350, y)
-                v = b.math("SUBTRACT", 1.0, b.math("DIVIDE", b.math("ADD", gg, 0.5, None, x0 + 1050, y - 60), float(n), None, x0 + 1200, y - 60), None, x0 + 1350, y - 60)
-                tex = b.nodes.new("ShaderNodeTexImage")
-                tex.image = image
-                tex.interpolation = "Closest"
-                tex.extension = "EXTEND"
-                tex.location = (x0 + 1500, y)
-                b.links.new(b.combine(u, v, x0 + 1450, y), tex.inputs["Vector"])
-                corners[(rb, gb, bb)] = tex.outputs["Color"]
-                k += 1
-    # Lerp along red, then green, then blue.
-    rg = {}
-    for gb in (0, 1):
-        for bb in (0, 1):
-            rg[(gb, bb)] = b.lerp(corners[(0, gb, bb)], corners[(1, gb, bb)], fr, x0 + 1750, 500 - (gb * 2 + bb) * 150)
-    gs = {bb: b.lerp(rg[(0, bb)], rg[(1, bb)], fg, x0 + 2050, 300 - bb * 150) for bb in (0, 1)}
-    return b.lerp(gs[0], gs[1], fb, x0 + 2350, 200)
-
-
-def _cartoon(b, colour, tone_map, x0):
-    """alHdrCompose's cartoon step: mix(c⁴, c, max(clamp01(mean of smoothstep(step, step + width, luma)), 1 − rate))."""
-    nodes, links = b.nodes, b.links
-    luma = nodes.new("ShaderNodeVectorMath")
-    luma.operation = "DOT_PRODUCT"
-    luma.location = (x0, -300)
-    links.new(colour, luma.inputs[0])
-    luma.inputs[1].default_value = (0.298912, 0.586611, 0.114477)
-    lumi = b.math("ADD", luma.outputs[1], 0.0, None, x0 + 150, -300)
-    lumi.node.use_clamp = True
-    total = None
-    for i in range(3):
-        step = nodes.new("ShaderNodeMapRange")
-        step.interpolation_type = "SMOOTHSTEP"
-        step.clamp = True
-        step.location = (x0 + 300, -200 - i * 200)
-        links.new(lumi, step.inputs["Value"])
-        step.inputs["From Min"].default_value = tone_map["toonStep"][i]
-        step.inputs["From Max"].default_value = tone_map["toonStep"][i] + tone_map["toonWidth"][i]
-        total = step.outputs["Result"] if total is None else b.math("ADD", total, step.outputs["Result"], None, x0 + 450, -200 - i * 200)
-    rate = b.math("MAXIMUM", b.math("MULTIPLY", total, 0.33333, None, x0 + 600, -300), 1 - tone_map["toonShadeRate"], None, x0 + 750, -300)
-    rate.node.use_clamp = True
-    square = b.vector("MULTIPLY", colour, colour, x0 + 300, 100)
-    dark = b.vector("MULTIPLY", square, square, x0 + 450, 100)
-    return b.lerp(dark, colour, rate, x0 + 900, 0)
-
-
 def sphere_sampler(name, images):
     """A 2D light map with explicit LOD (the material sphere map): inputs Vector (Blender UV, already flipped from the
     game's) and LOD, outputs Color and Alpha. Edges clamp, as the studio's sampler does."""
@@ -553,7 +402,7 @@ def sphere_sampler(name, images):
     split = group.nodes.new("ShaderNodeSeparateXYZ")
     split.location = (-1000, 0)
     group.links.new(inputs.outputs["Vector"], split.inputs[0])
-    color, alpha = b.mip_chain(images, split.outputs[0], split.outputs[1], inputs.outputs["LOD"], wrap_u=False)
+    color, alpha = _sample_mips(b, images, split.outputs[0], split.outputs[1], inputs.outputs["LOD"], wrap_u=False)
     group.links.new(color, outputs.inputs["Color"])
     group.links.new(alpha, outputs.inputs["Alpha"])
     return group

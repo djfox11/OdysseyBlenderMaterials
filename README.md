@@ -67,12 +67,22 @@ studio's default framing, or the one in `--camera`).
 `--lighting` takes the same values as the studio's: `css` (default) is Cafe Shader Studio's light cube, shown as the raw
 light buffer; a stage area (e.g. `CapWorldHomeStage/0`) bakes that area's light maps, sun, fog and tone mapping with
 the studio's renderer (a hidden OpenGL window), and adds the area's sky. Render with EEVEE and the **Standard** view
-transform: the materials do the game's tone mapping themselves. Set Preferences › Viewport › Anisotropic Filtering to
-8× (as the studio samples); at Blender's default 2× the sky's horizon looks slightly off.
+transform: the game's tone mapping is done for you. Set Preferences › Viewport › Anisotropic Filtering to 8× (as the
+studio samples); at Blender's default 2× the sky's horizon looks slightly off.
+
+The stage's fog and tone mapping (exposure, tone curve, colour correction) run once per frame in the **compositor**, as
+the game applies them to the whole frame: the import adds an *SMO Stage* group between Render Layers and the output
+(with the Depth and Position passes and an `smo_fog` AOV it reads) and turns on the viewport compositor, so Rendered
+view shows the final look. In camera view the viewport compositor only covers the camera frame. If the scene's
+compositor already has your own nodes, the group is added unconnected for you to wire in.
 
 The sky follows the scene's active camera (switching cameras or camera markers moves it) and resizes to half that
 camera's far clip, so it always stays behind everything. Free viewport navigation isn't a camera, so there the sky stays
 where the active camera is.
+
+Each material compiles its own EEVEE shader, about 1–2 s the first time (the GPU driver caches them for later
+imports). For many materials at once, Preferences › System › Shader Compilation › Workers = 8 compiles about 1.4×
+faster than the default.
 
 With stage lighting the import adds an **SMO Lighting** empty. Rotate it (Z by default; unlock X and Y to tilt) to turn
 the stage lighting and sky around the actor; it can be keyframed. The arrow under it shows where the sun is.

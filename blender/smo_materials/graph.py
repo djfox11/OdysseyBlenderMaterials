@@ -16,7 +16,7 @@ import math
 
 import bpy
 
-from . import groups
+from . import compositor, groups
 
 COLUMN = 200
 ROW = 110
@@ -792,9 +792,9 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
 def build_material(name, package, program, material, base_dir, report, lighting_empty=None, role="actor"):
     """A Blender material showing the light buffer as the studio's Cafe Shader Studio view does: the material's group
     (its parameters editable on the group node), an Emission of its light buffer, the alpha test, and one AOV per
-    channel (smo_lightBuf, smo_baseColor, ...). Under stage lighting it adds the deferred sun and fog (actors' opaque
-    materials) and the display pass; lighting_empty turns the lighting. A sky (role "sky") gets only the display pass,
-    as the studio draws it outside the G-buffer."""
+    channel (smo_lightBuf, smo_baseColor, ...). Under stage lighting, actors' opaque materials add the deferred sun
+    (lighting_empty turns it) and mark the smo_fog AOV; fog and the HDR compose follow in the compositor
+    (compositor.py). A sky (role "sky") gets neither, as the studio draws it outside the G-buffer."""
     group, _ = build_group(f"SMO {name}", package, program, material, base_dir, report, lighting_empty)
     mat = bpy.data.materials.new(name)
     if bpy.app.version < (5, 0, 0):
@@ -847,29 +847,19 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         light = add.outputs[0]
         emission.location = (750, 100)
         out.location = (1150, 0)
-    if info and light is not None:
-        # Then, as the game: fog over opaque pixels (translucent ones are drawn after it), and the HDR compose
-        # (exposure, tone curve, colour correction) over everything. Both groups are shared per package.
-        environment = package["environment"]
-        label = f"{info['stage']} {info['areaIndex']}"
-        if opaque:
-            sky = [load_image(base_dir, f, "Non-Color") for f in environment.get("stageCube", [])]
-            fog_node = nodes.new("ShaderNodeGroup")
-            fog_node.node_tree = groups.fog(f"SMO Fog ({label})", info["fog"], info["yFog"], info.get("heightFog", False),
-                                            info.get("elevation", 0.0), sky, lighting_empty)
-            fog_node.label = "Fog"
-            fog_node.location = (750, 300)
-            links.new(light, fog_node.inputs["Color"])
-            light = fog_node.outputs["Color"]
-        lut = load_image(base_dir, environment["colorCorrection"], "Non-Color") if environment.get("colorCorrection") else None
-        display_node = nodes.new("ShaderNodeGroup")
-        display_node.node_tree = groups.display(f"SMO Display ({label})", info["toneMap"], lut)
-        display_node.label = "Display (exposure, tone curve, colour correction)"
-        display_node.location = (950, 300)
-        links.new(light, display_node.inputs["Color"])
-        light = display_node.outputs["Color"]
-        emission.location = (1150, 100)
-        out.location = (1550, 0)
+    if info and opaque:
+        # Fog (over opaque pixels, as the game's fog pass) and the HDR compose (over everything, after translucent
+        # surfaces blend in) run once per frame in the compositor (compositor.py); this marks where fog applies.
+        mask = nodes.new("ShaderNodeOutputAOV")
+        mask.aov_name = compositor.FOG_AOV
+        mask.location = (out.location.x, -100)
+        # White into a colour AOV, linked: Blender 5 writes no AOV from an unlinked default, and drops a value AOV once
+        # a colour AOV is added after the materials exist (compositor.ensure_passes).
+        one = nodes.new("ShaderNodeValue")
+        one.outputs[0].default_value = 1.0
+        one.label = "Fog applies here"
+        one.location = (out.location.x - 200, -100)
+        links.new(one.outputs[0], mask.inputs["Color"])
     if light is not None:
         links.new(light, emission.inputs["Color"])
 

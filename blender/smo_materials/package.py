@@ -9,7 +9,7 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Vector
 
-from . import graph
+from . import compositor, graph
 
 # The game is Y-up; Blender is Z-up. Objects keep game coordinates in their local space and are stood up by this
 # rotation, so object space stays game world space for the materials.
@@ -33,6 +33,8 @@ def load(path, report=print):
     camera = build_camera(package["camera"], package["actor"], collection)
     info = package.get("lightingInfo")
     lighting = lighting_empty(info, collection) if info else None
+    if info:
+        compositor.ensure_passes(bpy.context.scene)
 
     for index, program in package["programs"].items():
         for note in program.get("notes", []):
@@ -62,6 +64,8 @@ def load(path, report=print):
             child.empty_display_size = size * 0.75
     if sky:
         place_sky(sky, lighting, camera)
+    if info:
+        compositor.setup(bpy.context.scene, package, base_dir, lighting, camera, graph.load_image, report)
     return objects + sky, camera, package
 
 
@@ -118,6 +122,7 @@ def follow_active_camera(scene, camera=None):
     camera = camera or scene.camera
     if camera is None or camera.type != "CAMERA":
         return
+    compositor.retarget_camera(camera)
     for obj in scene.objects:
         if obj.get("smo_role") != "sky" or (follow := obj.constraints.get(SKY_FOLLOW)) is None:
             continue
