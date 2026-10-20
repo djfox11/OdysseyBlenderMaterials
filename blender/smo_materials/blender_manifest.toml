@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+
+id = "smo_materials"
+version = "0.3.0"
+name = "SMO Materials"
+tagline = "Rebuilds Super Mario Odyssey materials from their shaders"
+maintainer = "evanmcnicol"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Material", "Import-Export"]

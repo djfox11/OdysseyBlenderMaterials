@@ -1,0 +1,15 @@
+<Project>
+  <!-- Shared settings. The C# side builds on OdysseyParticleStudio's libraries, checked out next to this repo. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);NU1903;CS1591</NoWarn>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)'))</RepoRoot>
+    <!-- Override with -p:OpsDir=... if OdysseyParticleStudio lives elsewhere. -->
+    <OpsDir Condition="'$(OpsDir)' == ''">$([System.IO.Path]::GetFullPath('$(RepoRoot)..\OdysseyParticleStudio'))\</OpsDir>
+    <EffectLibDir>$(OpsDir)external\EffectLibrary\EffectLibrary\</EffectLibDir>
+    <CssDir>$(OpsDir)external\Cafe-Shader-Studio\</CssDir>
+  </PropertyGroup>
+</Project>

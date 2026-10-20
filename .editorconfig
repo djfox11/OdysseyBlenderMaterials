@@ -1,0 +1,13 @@
+root = true
+
+[*.cs]
+indent_style = space
+indent_size = 4
+charset = utf-8
+
+# Submodule sources compiled into our projects (e.g. Cafe Shader Studio's ImGui controller):
+# treat as generated so our nullable/analyzer settings don't apply to code we don't own.
+[external/**.cs]
+generated_code = true
+dotnet_diagnostic.CS0162.severity = none
+dotnet_diagnostic.CS0219.severity = none

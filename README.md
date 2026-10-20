@@ -1,0 +1,74 @@
+# Odyssey Blender Materials
+
+A Blender (EEVEE) extension that rebuilds **Super Mario Odyssey actor materials** as node graphs, from each material's own
+`alRenderMaterial` shader options, and lights them with the game's light maps and presets. See [PLAN.md](PLAN.md).
+
+Work in progress: actors with the studio's stage lighting (light maps, deferred sun, fog, tone mapping and colour
+correction) render in EEVEE within about 1–1.5/255 of Odyssey Particle Studio for the tested stages.
+
+No game data is included. Point the tools at your own romfs dump.
+
+## Requirements
+
+- The .NET 10 SDK on Windows.
+- [OdysseyParticleStudio](../OdysseyParticleStudio) checked out next to this repo, with its submodules (override the location
+  with `-p:OpsDir=<path>`).
+- Blender 4.5 LTS or later (tested on 4.5.5, 5.0, 5.1 and 5.2).
+
+## Tools
+
+```powershell
+dotnet run --project tools/MaterialSurvey -c Release -- "D:\Dumps\Super Mario Odyssey\romfs" out/material-survey.md
+```
+
+`MaterialSurvey` counts which alRenderMaterial option values and sampler assigns every ObjectData material uses, and checks
+that each shape resolves to a program. It also writes `option-pairs.tsv`: programs whose options differ in exactly one
+option, for diffing.
+
+```powershell
+dotnet run --project tools/ShaderTrace -c Release -- <romfs> Kuribo BodyMT [--vertex]
+dotnet run --project tools/ShaderTrace -c Release -- <romfs> --all out/traces
+```
+
+`ShaderTrace` prints a material's program as expressions over named inputs: textures with their material sampler and
+texture name, `cMat` uniforms with the material's values, and geometry (`Nw` world normal, `Pv` view position, …). It
+rewrites the translator's scalar code into vector idioms (`normalize`, `dot`, `mulDir(view, …)`) and checks numerically that
+the rewrite computes the same values; `--raw` prints the literal trace instead. `--all` traces every program ObjectData
+uses into one file each, plus `index.tsv`.
+
+```powershell
+dotnet test
+```
+
+## Exporting an actor and importing it in Blender
+
+```powershell
+dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>]] [--action <name>] [--frame <n>] [--camera studio.json]
+```
+
+writes `package.json`, `mesh.bin`, textures and lighting images. Install `blender/smo_materials` as an extension
+(zip the folder, or symlink it into Blender's extensions directory), then use **File › Import › SMO Package** on
+`package.json`. Each material is rebuilt from the game's shader program; the scene's camera is the package's (the
+studio's default framing, or the one in `--camera`).
+
+`--lighting` takes the same values as the studio's: `css` (default) is Cafe Shader Studio's light cube, shown as the raw
+light buffer; a stage area (e.g. `CapWorldHomeStage/0`) bakes that area's light maps, sun, fog and tone mapping with
+the studio's renderer (a hidden OpenGL window), and adds the area's sky. Render with EEVEE and the **Standard** view
+transform: the materials do the game's tone mapping themselves. Set Preferences › Viewport › Anisotropic Filtering to
+8× (as the studio samples); at Blender's default 2× the sky's horizon looks slightly off.
+
+With stage lighting the import adds an **SMO Lighting** empty. Rotate it (Z by default; unlock X and Y to tilt) to turn
+the stage lighting and sky around the actor; it can be keyframed. The arrow under it shows where the sun is.
+
+## Checking against Odyssey Particle Studio
+
+```powershell
+OdysseyParticleStudio.exe --romfs <romfs> --select actor:Kuribo --tab Actor --lighting CapWorldHomeStage/0 --no-grid --frame 0 --size 1600x960 --capture studio.png --capture-info studio.json
+dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo-Cap --lighting CapWorldHomeStage/0 --camera studio.json
+blender -b --factory-startup --python tools/blender/parity.py -- <abs>/package.json <abs>/studio.png <abs>/studio.json <abs out dir>
+```
+
+`parity.py` renders the package with EEVEE and writes `parity.json` (per-pixel differences inside the model) and
+`comparison.png` (studio | Blender | difference × 8); with a sky, also its comparison over the background
+(`sky_comparison.png`, which needs the studio's `--no-grid`). Pass absolute paths: Blender resolves relative ones against its
+own directory.

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Traces translated alRenderMaterial programs into expressions over named inputs (textures, cMat uniforms, vertex attributes).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OdysseyBlenderMaterials.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(OpsDir)src\OdysseyParticleStudio.Smo\OdysseyParticleStudio.Smo.csproj" />
+    <ProjectReference Include="$(OpsDir)src\OdysseyParticleStudio.Vfx\OdysseyParticleStudio.Vfx.csproj" />
+    <Reference Include="ShaderLibrary" HintPath="$(EffectLibDir)LIb\ShaderLibrary.dll" />
+    <Reference Include="BfresLibrary" HintPath="$(EffectLibDir)LIb\BfresLibrary.dll" />
+  </ItemGroup>
+</Project>

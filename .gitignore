@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+__pycache__/
+*.pyc
+# Survey output and exported packages are derived from game data: keep them local.
+out/
+*.png
+*.exr
+# Built extension zips (build with: blender --command extension build).
+*.zip

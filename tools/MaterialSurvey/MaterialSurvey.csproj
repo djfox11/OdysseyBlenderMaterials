@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Census of alRenderMaterial shader options across every ObjectData model material (Phase 0).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(OpsDir)src\OdysseyParticleStudio.Smo\OdysseyParticleStudio.Smo.csproj" />
+    <Reference Include="ShaderLibrary" HintPath="$(EffectLibDir)LIb\ShaderLibrary.dll" />
+    <Reference Include="BfresLibrary" HintPath="$(EffectLibDir)LIb\BfresLibrary.dll" />
+  </ItemGroup>
+</Project>

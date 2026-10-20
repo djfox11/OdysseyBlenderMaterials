@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Exports SMO actors for the Blender extension: posed meshes with the attributes the material traces read, decoded textures, the lighting environment, and each material's traced program as a node graph.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BCnEncoder.Net" Version="2.1.0" />
+    <!-- OpenTK 3's Windows code needs these (Windows Forms apps get them implicitly). -->
+    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="9.0.0" />
+    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\OdysseyBlenderMaterials.Trace\OdysseyBlenderMaterials.Trace.csproj" />
+    <!-- Odyssey Particle Studio's renderer, to bake a stage area's lighting as its actor view does. -->
+    <ProjectReference Include="$(OpsDir)src\OdysseyParticleStudio.Rendering\OdysseyParticleStudio.Rendering.csproj" />
+    <Reference Include="OpenTK" HintPath="$(CssDir)CafeShaderStudio\Lib\OpenTK.dll" />
+    <Reference Include="ShaderLibrary" HintPath="$(EffectLibDir)LIb\ShaderLibrary.dll" />
+    <Reference Include="BfresLibrary" HintPath="$(EffectLibDir)LIb\BfresLibrary.dll" />
+    <Reference Include="Syroot.Maths" HintPath="$(EffectLibDir)LIb\Syroot.Maths.dll" />
+    <Reference Include="Syroot.BinaryData" HintPath="$(EffectLibDir)LIb\Syroot.BinaryData.dll" />
+    <Reference Include="Syroot.NintenTools.NSW.Bntx" HintPath="$(EffectLibDir)LIb\Syroot.NintenTools.NSW.Bntx.dll" />
+  </ItemGroup>
+</Project>

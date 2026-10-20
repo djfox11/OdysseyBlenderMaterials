@@ -1,0 +1,436 @@
+using System.Numerics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using BfresLibrary;
+using OdysseyBlenderMaterials.Trace;
+using OdysseyParticleStudio.Smo;
+using OdysseyParticleStudio.Smo.Actors;
+using OdysseyParticleStudio.Smo.Graphics;
+
+namespace OdysseyBlenderMaterials.Export;
+
+/// <summary>The camera a package is set up for (System.Numerics conventions: row vectors, view looks down −Z).</summary>
+public sealed record PackageCamera(Matrix4x4 View, Matrix4x4 Projection, float Near, float Far, int Width, int Height);
+
+public sealed class PackageOptions
+{
+    public required string ActorArchive { get; init; }
+    public required string OutputDirectory { get; init; }
+    public string? Action { get; init; }
+    public float Frame { get; init; }
+
+    /// <summary>Cafe Shader Studio's environment cube (CubemapHDR2.dds) for the "css" lighting.</summary>
+    public required string CssCube { get; init; }
+
+    /// <summary>Cafe Shader Studio's directional-light colour map (HalfMap.dds).</summary>
+    public required string CssHalfMap { get; init; }
+
+    /// <summary>Camera to set up; null frames the actor as the studio's actor view does.</summary>
+    public PackageCamera? Camera { get; init; }
+
+    /// <summary>
+    /// "css" (Cafe Shader Studio's cube and view-space light), or a stage graphics area as "&lt;Stage&gt;[/&lt;area index&gt;]",
+    /// baked as the studio's actor view sets it up (<c>--lighting</c> takes the same values).
+    /// </summary>
+    public string Lighting { get; init; } = "css";
+}
+
+/// <summary>
+/// Writes a package the Blender extension imports: <c>package.json</c> (meshes, materials as traced node graphs, camera,
+/// lighting, engine uniform values), <c>mesh.bin</c> (vertex attributes and indices, little-endian float32/uint32),
+/// textures and lighting images. Lighting is Cafe Shader Studio's ("css") or a stage area's, baked with the studio's
+/// renderer (<see cref="LightingBake"/>): per material category a composed light cube and sphere map, and the
+/// directional light's colour map and direction.
+/// </summary>
+public static class PackageExporter
+{
+    public static void Export(GameRomFs romFs, PackageOptions options, TextWriter log)
+    {
+        string root = options.OutputDirectory;
+        Directory.CreateDirectory(Path.Combine(root, "textures"));
+        Directory.CreateDirectory(Path.Combine(root, "lighting"));
+
+        var actor = ActorLoader.Load(romFs, EffectDatabase.Empty, options.ActorArchive);
+        string? action = options.Action ?? MeshExport.DefaultAction(actor);
+        var meshes = MeshExport.Pose(actor, action, options.Frame);
+        log.WriteLine($"{actor.Name}: {meshes.Count} visible meshes, action {action ?? "(none)"} frame {options.Frame}");
+
+        var camera = options.Camera ?? DefaultCamera(meshes, 1280, 960);
+        var categories = meshes.Select(m => m.Owner.MaterialCategory).Distinct().ToList();
+        BakedLighting? baked = null;
+        if (!options.Lighting.Equals("css", StringComparison.OrdinalIgnoreCase))
+        {
+            var spec = options.Lighting.Split('/');
+            int areaIndex = spec.Length > 1 && int.TryParse(spec[1], out int a) ? a : 0;
+            baked = LightingBake.Bake(romFs, spec[0], areaIndex, categories, log);
+            foreach (var note in baked.Notes)
+                log.WriteLine($"  lighting: {note}");
+        }
+        var engine = EngineUniforms(camera, baked?.LightToward);
+
+        var archive = MaterialShaderArchive.Load(romFs);
+        var textures = new JsonObject();
+        var exportedTextures = new Dictionary<string, ExportedTexture>(StringComparer.Ordinal);
+        var materials = new JsonObject();
+        var programs = new JsonObject();
+        var meshList = new JsonArray();
+
+        using var binary = new BinaryWriter(File.Create(Path.Combine(root, "mesh.bin")));
+        void ExportMeshes(IEnumerable<PosedMesh> posed, MaterialShaderArchive shaders, string role)
+        {
+            foreach (var mesh in posed)
+            {
+                string key = $"{mesh.Owner.ArchiveName}/{mesh.Material.Name}/{mesh.SkinCount}";
+                if (!materials.ContainsKey(key))
+                    materials[key] = ExportMaterial(mesh, shaders, engine, root, textures, exportedTextures, programs, log);
+
+                var attributes = new JsonObject();
+                foreach (var (name, (components, values)) in mesh.Attributes)
+                {
+                    attributes[name] = new JsonObject { ["offset"] = binary.BaseStream.Position, ["components"] = components };
+                    foreach (float v in values)
+                        binary.Write(v);
+                }
+                long indexOffset = binary.BaseStream.Position;
+                foreach (uint i in mesh.Indices)
+                    binary.Write(i);
+                meshList.Add(new JsonObject
+                {
+                    ["name"] = $"{mesh.Owner.ArchiveName}/{mesh.Name}",
+                    ["role"] = role,
+                    ["material"] = key,
+                    ["vertexCount"] = mesh.VertexCount,
+                    ["indexCount"] = mesh.Indices.Length,
+                    ["indices"] = indexOffset,
+                    ["attributes"] = attributes,
+                });
+            }
+        }
+        ExportMeshes(meshes, archive, "actor");
+
+        // The preset's sky, drawn by the studio behind everything with its alRenderSky programs (no deferred light or
+        // fog; the compose applies).
+        if (baked?.SkyName is { } skyName && ActorLoader.FindArchive(romFs, skyName) is { } skyArchive)
+        {
+            var sky = ActorLoader.Load(romFs, EffectDatabase.Empty, skyArchive);
+            var skyMeshes = MeshExport.Pose(sky, MeshExport.DefaultAction(sky), 0);
+            ExportMeshes(skyMeshes, MaterialShaderArchive.Load(romFs, "alRenderSky"), "sky");
+            log.WriteLine($"  sky {skyName}: {skyMeshes.Count} meshes");
+        }
+
+        var package = new JsonObject
+        {
+            ["format"] = "smo-blender-package",
+            ["version"] = 1,
+            ["actor"] = actor.Name,
+            ["action"] = action,
+            ["frame"] = options.Frame,
+            ["lighting"] = baked != null ? "stage" : "css",
+            ["lightingInfo"] = baked != null ? LightingJson(baked) : null,
+            ["camera"] = CameraJson(camera),
+            ["environment"] = EnvironmentJson(options, baked, root),
+            ["uniforms"] = new JsonObject(engine.Select(p => KeyValuePair.Create(p.Key, (JsonNode?)new JsonArray(p.Value.Select(v => (JsonNode)v).ToArray())))),
+            ["textures"] = textures,
+            ["programs"] = programs,
+            ["materials"] = materials,
+            ["meshes"] = meshList,
+            ["binary"] = "mesh.bin",
+        };
+        File.WriteAllText(Path.Combine(root, "package.json"), package.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        log.WriteLine($"{materials.Count} materials ({programs.Count} programs), {textures.Count} textures -> {root}");
+    }
+
+    /// <summary>
+    /// A material: its program (whose graph is written once to <paramref name="programs"/>, shared by every material
+    /// using it), its samplers' textures and its cMat values, which the graph reads as named inputs.
+    /// </summary>
+    private static JsonObject ExportMaterial(PosedMesh mesh, MaterialShaderArchive archive, Dictionary<string, float[]> engine, string root,
+        JsonObject textures, Dictionary<string, ExportedTexture> exported, JsonObject programs, TextWriter log)
+    {
+        var material = mesh.Material;
+        var program = archive.Find(material, mesh.SkinCount)
+                      ?? throw new InvalidDataException($"{material.Name}: no {archive.Name} program");
+        var trace = MaterialTrace.Trace(program.Model, program.Index, material);
+        var channels = MaterialGraph.Extract(trace);
+
+        // Samplers: material textures (exported once each) or engine-provided ones.
+        var samplers = new JsonObject();
+        var symbols = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var binding in trace.Textures)
+        {
+            string described = binding.MaterialSampler == null ? binding.Symbol : $"{binding.Symbol}({binding.MaterialSampler})";
+            symbols[described] = binding.Symbol;
+            if (binding.MaterialSampler != null && binding.Texture != null && mesh.Owner.Model.FindTexture(binding.Texture) is { } entry)
+            {
+                if (!exported.TryGetValue(entry.Name, out var file))
+                {
+                    file = exported[entry.Name] = TextureExport.Write(entry, Path.Combine(root, "textures"), "textures");
+                    textures[entry.Name] = new JsonObject { ["file"] = file.File, ["colorSpace"] = file.ColorSpace, ["width"] = file.Width, ["height"] = file.Height };
+                }
+                var sampler = material.Samplers[binding.MaterialSampler].TexSampler;
+                samplers[binding.Symbol] = new JsonObject
+                {
+                    ["texture"] = entry.Name,
+                    ["wrap"] = new JsonArray(Wrap(sampler.ClampX.ToString()), Wrap(sampler.ClampY.ToString())),
+                };
+            }
+            else
+            {
+                samplers[binding.Symbol] = new JsonObject { ["engine"] = EngineSampler(binding.Symbol, binding.IsCube) };
+            }
+        }
+
+        // alRenderMaterial programs by index; other archives' (alRenderSky) prefixed with the archive name.
+        string programKey = trace.ProgramIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (archive.Name != "alRenderMaterial")
+            programKey = $"{archive.Name}/{programKey}";
+        if (!programs.ContainsKey(programKey))
+            programs[programKey] = ExportProgram(trace, channels, symbols, engine, material.Name, log);
+
+        var uniforms = new JsonObject();
+        foreach (var u in trace.MaterialUniforms)
+            uniforms[u.Name] = new JsonArray(u.Values.Select(v => (JsonNode)v).ToArray());
+
+        return new JsonObject
+        {
+            ["name"] = material.Name,
+            ["archive"] = mesh.Owner.ArchiveName,
+            ["category"] = mesh.Owner.MaterialCategory,
+            ["program"] = programKey,
+            ["options"] = new JsonObject(TraceReport.NonDefaultOptions(program.Model, material).Select(o => KeyValuePair.Create(o.Name, (JsonNode?)o.Value))),
+            ["samplers"] = samplers,
+            ["uniforms"] = uniforms,
+        };
+    }
+
+    /// <summary>A program's graph: its nodes, the channels and discard conditions among them, and notes.</summary>
+    private static JsonObject ExportProgram(MaterialTrace trace, MaterialGraph.Channels channels, Dictionary<string, string> symbols,
+        Dictionary<string, float[]> engine, string example, TextWriter log)
+    {
+        var names = channels.Values.Keys.ToList();
+        var roots = names.Select(n => channels.Values[n]).Concat(channels.Discards).ToList();
+        var (nodes, ids) = MaterialGraph.Serialise(roots, described => symbols.GetValueOrDefault(described, described));
+
+        var missing = new List<string>();
+        foreach (var leaf in roots.SelectMany(ExprWalk.Leaves).Select(l => l.Name).Distinct())
+        {
+            if (leaf.StartsWith("cMat.", StringComparison.Ordinal) || leaf.StartsWith("sampler:", StringComparison.Ordinal) || IsVertexInput(leaf))
+                continue;
+            if (!engine.ContainsKey(leaf))
+                missing.Add(leaf);
+        }
+
+        var notes = channels.Notes.Concat(trace.Notes).ToList();
+        if (missing.Count > 0)
+            notes.Add("inputs without a value (read as 0): " + string.Join(", ", missing));
+        foreach (var note in notes)
+            log.WriteLine($"  program {trace.ProgramIndex} ({example}): {note}");
+
+        return new JsonObject
+        {
+            ["nodes"] = nodes,
+            ["channels"] = new JsonObject(names.Select((n, i) => KeyValuePair.Create(n, (JsonNode?)ids[i]))),
+            ["discard"] = new JsonArray(ids.Skip(names.Count).Select(i => (JsonNode)i).ToArray()),
+            ["notes"] = new JsonArray(notes.Select(n => (JsonNode)n).ToArray()),
+        };
+    }
+
+    // Inputs Blender supplies itself: geometry, and the camera matrices of mulDir/mulPoint.
+    private static bool IsVertexInput(string leaf) =>
+        leaf is "aTexCoord0" or "aTexCoord1" or "aColor" or "linearDepth" or "Pc" or "view" or "invView" or "projView"
+        || (leaf.EndsWith("_n", StringComparison.Ordinal) ? leaf[..^2] : leaf) is "Nw" or "Tw" or "Bw" or "Pw" or "Pv" or "Nv" or "Tv" or "Bv";
+
+    private static string Wrap(string clamp) =>
+        clamp.Contains("MirrorOnce", StringComparison.Ordinal) ? "mirrorOnce"
+        : clamp.Contains("Mirror", StringComparison.Ordinal) ? "mirror"
+        : clamp.Contains("Clamp", StringComparison.Ordinal) ? "clamp"
+        : "repeat";
+
+    /// <summary>
+    /// What the studio binds for a sampler the material doesn't assign: the light cube for _m0 and any other cube, the
+    /// sphere map for _m1 (black without one), the directional light's colour map, and white for everything else.
+    /// </summary>
+    private static string EngineSampler(string symbol, bool isCube) => symbol switch
+    {
+        "_m0" => "materialCube",
+        "_m1" => "materialSphere",
+        "cDirectionalLightColor" => "directionalLightColor",
+        _ when isCube => "materialCube",
+        _ => "white",
+    };
+
+    /// <summary>
+    /// The lighting images: Cafe Shader Studio's cube (also the fallback for categories without a light cube, as in the
+    /// studio) and light colour map, or the baked area's per-category cubes and spheres and its light colour map.
+    /// </summary>
+    private static JsonObject EnvironmentJson(PackageOptions options, BakedLighting? baked, string root)
+    {
+        string directory = Path.Combine(root, "lighting");
+        static JsonArray Files(IEnumerable<string> files) => new(files.Select(f => (JsonNode)f!).ToArray());
+        var environment = new JsonObject
+        {
+            ["materialCube"] = Files(EnvironmentExport.WriteCubeMips(options.CssCube, directory, "lighting", "css_cube")),
+        };
+        if (baked == null)
+        {
+            environment["directionalLightColor"] = EnvironmentExport.WriteHalfMap(options.CssHalfMap, directory, "lighting", "css_halfmap");
+            return environment;
+        }
+        environment["directionalLightColor"] = EnvironmentExport.WriteFloatImage(baked.DirectionalLightColor, 2, 1, directory, "lighting", "light_colour");
+        var categories = new JsonObject();
+        foreach (var (name, light) in baked.Categories)
+        {
+            string prefix = "category_" + TextureExport.Sanitise(name);
+            categories[name] = new JsonObject
+            {
+                ["materialCube"] = light.CubeMips != null ? Files(EnvironmentExport.WriteCubeMips(light.CubeMips, light.CubeSize, directory, "lighting", prefix + "_cube")) : null,
+                ["materialSphere"] = light.SphereMips != null ? Files(EnvironmentExport.WriteFloatMips(light.SphereMips, light.SphereSize, directory, "lighting", prefix + "_sphere")) : null,
+            };
+        }
+        environment["categories"] = categories;
+        if (baked.StageCubeMips != null)
+            environment["stageCube"] = Files(EnvironmentExport.WriteCubeMips(baked.StageCubeMips, baked.StageCubeSize, directory, "lighting", "stage_cube"));
+        if (baked.ColorCorrectionLut is { } lut)
+        {
+            // The 8×8×8 LUT as a 64×8 strip: slice b at x = 8b, red along x, green along y (rows from g = 0).
+            const int n = 8;
+            var strip = new byte[n * n * n * 4];
+            for (int b = 0; b < n; b++)
+            for (int g = 0; g < n; g++)
+            for (int r = 0; r < n; r++)
+                Array.Copy(lut, ((b * n + g) * n + r) * 4, strip, (g * n * n + b * n + r) * 4, 4);
+            ImageFiles.WritePng(Path.Combine(directory, "color_correction.png"), n * n, n, strip);
+            environment["colorCorrection"] = "lighting/color_correction.png";
+        }
+        return environment;
+    }
+
+    /// <summary>
+    /// alHdrCompose's settings as the studio uses them: exposure, tone map (1 exposure, 6 power, 8 S-curve; anything
+    /// else falls back to 8 as SMO only compiles those three), the S-curve's toe and shoulder coefficients, the cartoon
+    /// step.
+    /// </summary>
+    private static JsonObject ToneMapJson(HdrComposeParam hdr)
+    {
+        static JsonArray Vector4Json(Vector4 v) => new(v.X, v.Y, v.Z, v.W);
+        var (toe, shoulder) = hdr.SCurveCoefficients();
+        return new JsonObject
+        {
+            ["exposure"] = MathF.Max(hdr.Exposure, 0.001f),
+            ["type"] = hdr.ToneMapType is 1 or 6 or 8 ? hdr.ToneMapType : 8,
+            ["powerBase"] = new JsonArray(hdr.ToneMapPowerBase.X, hdr.ToneMapPowerBase.Y, hdr.ToneMapPowerBase.Z),
+            ["crossOver"] = hdr.CrossOver,
+            ["toe"] = Vector4Json(toe),
+            ["shoulder"] = Vector4Json(shoulder),
+            ["toonShadeRate"] = hdr.ToonShadeRate,
+            ["toonStep"] = new JsonArray(hdr.ToonStep.X, hdr.ToonStep.Y, hdr.ToonStep.Z),
+            ["toonWidth"] = new JsonArray(hdr.ToonWidth.X, hdr.ToonWidth.Y, hdr.ToonWidth.Z),
+        };
+    }
+
+    /// <summary>A preset section (fog, HDR compose) as JSON, vectors as {X, Y, Z(, W)}.</summary>
+    private static JsonNode? PresetJson<T>(T section) =>
+        JsonSerializer.SerializeToNode(section, new JsonSerializerOptions { IncludeFields = true });
+
+    private static JsonObject LightingJson(BakedLighting baked)
+    {
+        static JsonArray Vector(Vector3 v) => new(v.X, v.Y, v.Z);
+        return new JsonObject
+        {
+            ["stage"] = baked.Stage,
+            ["areaIndex"] = baked.AreaIndex,
+            ["area"] = baked.Area.AreaName,
+            ["suffix"] = baked.Area.Suffix,
+            ["preset"] = baked.Area.PresetName,
+            ["baseAngle"] = Vector(baked.Area.BaseAngle),
+            ["lightToward"] = Vector(baked.LightToward),
+            // Texel 1 of the light colour map: what the deferred pass multiplies the sun's diffuse by.
+            ["lightColor"] = new JsonArray(baked.DirectionalLightColor[4], baked.DirectionalLightColor[5], baked.DirectionalLightColor[6]),
+            ["fog"] = PresetJson(baked.Preset.Fog),
+            ["yFog"] = PresetJson(baked.Preset.YFog),
+            ["hdr"] = PresetJson(baked.Preset.Hdr),
+            ["toneMap"] = ToneMapJson(baked.Preset.Hdr),
+            // The studio's defaults: height fog off (it depends on where the actor stands), the actor at height 0.
+            ["heightFog"] = false,
+            ["elevation"] = 0,
+            ["sky"] = baked.SkyName,
+            ["notes"] = new JsonArray(baked.Notes.Select(n => (JsonNode)n).ToArray()),
+        };
+    }
+
+    /// <summary>
+    /// Values of the engine's uniform rows as leaf names (cMdlEnvView, cHdrTranslate, cModelAdditionalInfo), computed as the
+    /// studio does for the camera with CSS lighting.
+    /// </summary>
+    private static Dictionary<string, float[]> EngineUniforms(PackageCamera camera, Vector3? lightToward)
+    {
+        var values = new Dictionary<string, float[]>(StringComparer.Ordinal);
+        var envView = MaterialUniforms.EnvView(camera.View, camera.Projection, lightToward, camera.Near, camera.Far, new Vector2(camera.Width, camera.Height));
+        for (int row = 0; row * 16 + 16 <= envView.Length; row++)
+            values[MaterialTrace.EnvViewRowName(row)] = Row(envView, row);
+        var hdr = MaterialUniforms.HdrTranslate();
+        values["hdrTranslate[0]"] = hdr[..4];
+        var additional = MaterialUniforms.AdditionalInfo();
+        for (int row = 0; row * 4 + 4 <= additional.Length; row++)
+            values[$"addInfo[{row}]"] = additional[(row * 4)..(row * 4 + 4)];
+        return values;
+
+        static float[] Row(byte[] bytes, int row) => Enumerable.Range(0, 4).Select(i => BitConverter.ToSingle(bytes, row * 16 + i * 4)).ToArray();
+    }
+
+    /// <summary>The studio's actor-view framing: orbit yaw 0.6, pitch 0.35, distance 2.6 × radius, 45° vertical field of view.</summary>
+    public static PackageCamera DefaultCamera(IReadOnlyList<PosedMesh> meshes, int width, int height)
+    {
+        var min = new Vector3(float.MaxValue);
+        var max = new Vector3(float.MinValue);
+        foreach (var mesh in meshes)
+        {
+            var p = mesh.Attributes["Pw"].Values;
+            for (int i = 0; i < p.Length; i += 3)
+            {
+                var v = new Vector3(p[i], p[i + 1], p[i + 2]);
+                min = Vector3.Min(min, v);
+                max = Vector3.Max(max, v);
+            }
+        }
+        var center = (min + max) * 0.5f;
+        float radius = MathF.Max(Vector3.Distance(min, max) * 0.5f, 20) * 1.2f;
+        float distance = radius * 2.6f, yaw = 0.6f, pitch = 0.35f;
+        var eye = center + new Vector3(MathF.Cos(pitch) * MathF.Sin(yaw), MathF.Sin(pitch), MathF.Cos(pitch) * MathF.Cos(yaw)) * distance;
+        float near = MathF.Max(distance * 0.01f, 0.1f), far = distance * 20;
+        return new PackageCamera(Matrix4x4.CreateLookAt(eye, center, Vector3.UnitY),
+            Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4, width / (float)height, near, far), near, far, width, height);
+    }
+
+    /// <summary>Reads the camera from the studio's <c>--capture-info</c> JSON.</summary>
+    public static PackageCamera CameraFromCaptureInfo(string path)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        var camera = document.RootElement.GetProperty("camera");
+        var size = document.RootElement.GetProperty("viewport").GetProperty("size");
+        static Matrix4x4 Matrix(JsonElement e)
+        {
+            var f = e.EnumerateArray().Select(x => x.GetSingle()).ToArray();
+            return new Matrix4x4(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+        }
+        return new PackageCamera(Matrix(camera.GetProperty("view")), Matrix(camera.GetProperty("projection")),
+            camera.GetProperty("near").GetSingle(), camera.GetProperty("far").GetSingle(),
+            (int)size[0].GetSingle(), (int)size[1].GetSingle());
+    }
+
+    private static JsonObject CameraJson(PackageCamera camera)
+    {
+        static JsonArray Matrix(Matrix4x4 m) => new(new[] { m.M11, m.M12, m.M13, m.M14, m.M21, m.M22, m.M23, m.M24, m.M31, m.M32, m.M33, m.M34, m.M41, m.M42, m.M43, m.M44 }
+            .Select(v => (JsonNode)v).ToArray());
+        return new JsonObject
+        {
+            ["view"] = Matrix(camera.View),
+            ["projection"] = Matrix(camera.Projection),
+            ["near"] = camera.Near,
+            ["far"] = camera.Far,
+            ["width"] = camera.Width,
+            ["height"] = camera.Height,
+            ["convention"] = "System.Numerics row-major, row vectors (v * M); view space looks down -Z, game world is Y-up",
+        };
+    }
+}

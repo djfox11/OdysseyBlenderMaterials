@@ -1,0 +1,863 @@
+"""Builds Blender shader nodes from a traced SMO material program (package.json "programs" entries).
+
+Each material becomes a node group ("SMO <material>") computing its program's channels: the program's graph, with the
+material's cMat values as group inputs (so they can be edited, and every material of a program gets the same structure,
+which EEVEE compiles once) and its textures inside. The material's own tree is that group, an Emission of the light
+buffer, the alpha test and AOVs.
+
+Each trace node becomes nodes computing the same value. Values are scalars (Math nodes), 2/3-vectors (Vector Math) or
+4-vectors (a vector socket plus a scalar "w" socket); constants fold in Python and end up as socket defaults.
+
+Geometry comes from the mesh attributes the exporter wrote, in object space, which is game world space (the object's
+rotation stands the Y-up game model up in Blender). So the game's view matrix is Blender's Object -> Camera transform.
+"""
+
+import math
+
+import bpy
+
+from . import groups
+
+COLUMN = 200
+ROW = 110
+
+# Scalar functions with a direct Math node: name -> (operation, extra constant inputs)
+SCALAR_FUNCTIONS = {
+    "abs": ("ABSOLUTE", ()), "sqrt": ("SQRT", ()), "inversesqrt": ("INVERSE_SQRT", ()), "exp": ("EXPONENT", ()),
+    "floor": ("FLOOR", ()), "ceil": ("CEIL", ()), "fract": ("FRACT", ()), "trunc": ("TRUNC", ()), "int": ("TRUNC", ()),
+    "uint": ("TRUNC", ()), "sign": ("SIGN", ()), "sin": ("SINE", ()), "cos": ("COSINE", ()), "min": ("MINIMUM", ()),
+    "max": ("MAXIMUM", ()), "pow": ("POWER", ()), "log": ("LOGARITHM", (math.e,)),
+}
+# Component-wise functions Vector Math does directly.
+VECTOR_FUNCTIONS = {
+    "abs": "ABSOLUTE", "floor": "FLOOR", "ceil": "CEIL", "fract": "FRACTION", "min": "MINIMUM", "max": "MAXIMUM",
+    "sin": "SINE", "cos": "COSINE",
+}
+BINARY_SCALAR = {"+": "ADD", "-": "SUBTRACT", "*": "MULTIPLY", "/": "DIVIDE", "&&": "MULTIPLY", "||": "MAXIMUM"}
+BINARY_VECTOR = {"+": "ADD", "-": "SUBTRACT", "*": "MULTIPLY", "/": "DIVIDE"}
+GEOMETRY = {"Nw", "Tw", "Bw", "Nw_n", "Tw_n", "Bw_n"}
+VIEW_SPACE = {"Nv": "Nw", "Tv": "Tw", "Bv": "Bw", "Nv_n": "Nw_n", "Tv_n": "Tw_n", "Bv_n": "Bw_n"}
+
+
+class Val:
+    """A computed value. width 1: sock is a float socket; 2/3: a vector socket; 4: vector socket plus w (a Val of width
+    1). const holds a tuple (one entry per component) when the value is known in Python."""
+
+    __slots__ = ("width", "sock", "w", "const")
+
+    def __init__(self, width, sock=None, w=None, const=None):
+        self.width, self.sock, self.w, self.const = width, sock, w, const
+
+    @staticmethod
+    def of(*values):
+        return Val(len(values), const=tuple(float(v) for v in values))
+
+
+# Channels in the order their nodes are laid out (top to bottom); a node shared by several goes with the first.
+CHANNELS = [
+    ("baseColor", "Base Color", "NodeSocketColor"),
+    ("normal", "Normal", "NodeSocketVector"),
+    ("roughness", "Roughness", "NodeSocketFloat"),
+    ("metalness", "Metalness", "NodeSocketFloat"),
+    ("lightBuf", "Light Buffer", "NodeSocketColor"),
+    ("lightAlpha", "Light Alpha", "NodeSocketFloat"),
+]
+DISCARD = ("discard", "Discard", "NodeSocketFloat")
+BAND_LABELS = {
+    "baseColor": "Base colour", "normal": "Normal", "roughness": "Roughness", "metalness": "Metalness",
+    "lightBuf": "Light buffer (image-based light, emission, forward light)", "lightAlpha": "Light alpha",
+    "discard": "Alpha test",
+}
+
+
+def load_image(base_dir, relative, color_space):
+    """A package image (loaded once), read raw: alpha channel-packed so colour isn't premultiplied."""
+    path = bpy.path.abspath(str(base_dir / relative))
+    image = bpy.data.images.load(path, check_existing=True)
+    image.colorspace_settings.name = color_space
+    image.alpha_mode = "CHANNEL_PACKED"
+    return image
+
+
+def sample_clamped(image, u, v):
+    """Bilinear, clamp-to-edge sample of an image at game texture coordinates (v down), as RGBA floats."""
+    width, height = image.size
+    pixels = image.pixels[:]
+
+    def texel(x, y):
+        x, y = min(max(x, 0), width - 1), min(max(y, 0), height - 1)
+        i = (y * width + x) * 4
+        return pixels[i:i + 4]
+
+    tx, ty = u * width - 0.5, (1 - v) * height - 0.5
+    x0, y0 = math.floor(tx), math.floor(ty)
+    fx, fy = tx - x0, ty - y0
+    rows = [[a + (b - a) * fx for a, b in zip(texel(x0, y), texel(x0 + 1, y))] for y in (y0, y0 + 1)]
+    return [a + (b - a) * fy for a, b in zip(*rows)]
+
+
+def node_inputs(node):
+    inputs = [node[k] for k in ("a", "b", "c", "t", "f") if isinstance(node.get(k), int)]
+    return inputs + (node["a"] if isinstance(node.get("a"), list) else [])
+
+
+class MaterialBuilder:
+    def __init__(self, tree, package, program, material, base_dir, report, lighting_empty=None):
+        self.tree, self.nodes, self.links = tree, tree.nodes, tree.links
+        self.package, self.program, self.material, self.base_dir = package, program, material, base_dir
+        self.report = report
+        self.lighting_empty = lighting_empty  # turns the stage lighting (None: lighting fixed to the object)
+        self.vals = {}
+        self.column = 0
+        self.band = "lightBuf"
+        self.placed = []          # (node, band, column, row) for the final layout
+        self.rows = {}            # (band, column) -> rows used
+        self.leaf_cache = {}
+        self.split_cache = {}
+        self.reads_w = set()
+        self.parameters = {}      # cMat leaf -> (input socket name, w socket name or None)
+        self.input_nodes = []     # (Group Input node, socket names it shows)
+        self.warned = set()
+
+    # ---- node helpers ----
+
+    def warn(self, message):
+        if message not in self.warned:
+            self.warned.add(message)
+            self.report(f"{self.material['name']}: {message}")
+
+    def new(self, kind):
+        node = self.nodes.new(kind)
+        key = (self.band, self.column)
+        row = self.rows.get(key, 0)
+        self.rows[key] = row + 1
+        self.placed.append((node, self.band, self.column, row))
+        return node
+
+    # Approximate drawn heights (node dimensions aren't known until Blender draws the editor).
+    HEIGHTS = {
+        "TEX_IMAGE": 270, "MIX": 210, "VECT_MATH": 180, "MATH": 150, "SEPXYZ": 130, "COMBXYZ": 130,
+        "ATTRIBUTE": 170, "VECT_TRANSFORM": 170, "TEX_COORD": 230, "GROUP": 130, "GROUP_INPUT": 60,
+    }
+
+    def layout(self, bands):
+        """Places nodes in one framed band per channel, columns by depth, each column stacked by node height.
+        Returns the bottom edge and the last column."""
+        y = 0.0
+        for band in bands:
+            members = [(n, c) for n, b, c, _ in self.placed if b == band]
+            if not members:
+                continue
+            frame = self.nodes.new("NodeFrame")
+            frame.label = BAND_LABELS.get(band, band)
+            frame.label_size = 32
+            frame.location = (0, y)
+            stacks = {}
+            for node, column in members:
+                top = stacks.get(column, 60)
+                node.parent = frame
+                node.location = (column * COLUMN, -top)
+                stacks[column] = top + self.HEIGHTS.get(node.type, 150) + 20
+            y -= max(stacks.values()) + 160
+        return y, max((c for _, _, c, _ in self.placed), default=0)
+
+    def feed(self, socket, val, component=None):
+        """Connects a value to an input socket (constants become the socket's default)."""
+        if val.const is not None and socket.hide_value:
+            # A socket without a usable default (an Image Texture's Vector falls back to the UV map when unlinked):
+            # feed the constant through a node.
+            c = list(val.const) + [0.0] * 3
+            node = self.new("ShaderNodeCombineXYZ")
+            for i in range(3):
+                node.inputs[i].default_value = val.const[0] if val.width == 1 else c[i]
+            self.links.new(node.outputs[0], socket)
+            return
+        if val.const is not None:
+            if socket.type in ("VECTOR", "RGBA"):
+                c = list(val.const) + [0.0] * 3
+                default = (val.const[0],) * 3 if val.width == 1 else tuple(c[:3])
+                socket.default_value = default + (1.0,) if socket.type == "RGBA" else default
+            else:
+                socket.default_value = val.const[0] if component is None else val.const[component]
+            return
+        self.links.new(val.sock, socket)
+
+    def scalar(self, val):
+        """The scalar part of a value (its x for vectors, as GLSL would complain about anyway)."""
+        return val if val.width == 1 else self.component(val, 0)
+
+    def component(self, val, index):
+        if val.const is not None:
+            return Val.of(val.const[index] if index < len(val.const) else (1.0 if index == 3 else 0.0))
+        if val.width == 1:
+            return val
+        if index == 3:
+            return val.w if val.w is not None else Val.of(0.0)
+        key = val.sock.node.name + ":" + val.sock.identifier
+        split = self.split_cache.get(key)
+        if split is None:
+            split = self.new("ShaderNodeSeparateXYZ")
+            self.links.new(val.sock, split.inputs[0])
+            self.split_cache[key] = split
+        return Val(1, split.outputs[index])
+
+    def vector_part(self, val):
+        """A value as a 3-vector (scalars broadcast through Blender's implicit float -> vector conversion)."""
+        if val.const is not None:
+            c = val.const
+            return Val(3, const=(c[0],) * 3 if len(c) == 1 else tuple((list(c) + [0.0, 0.0])[:3]))
+        return Val(3, val.sock)
+
+    def combine(self, parts):
+        """A vector of len(parts) components from scalar parts (a 4th becomes w)."""
+        parts = [self.scalar(p) for p in parts]
+        width = len(parts)
+        if all(p.const is not None for p in parts):
+            return Val.of(*[p.const[0] for p in parts])
+        padded = parts + [Val.of(0.0)] * (3 - len(parts))
+        node = self.new("ShaderNodeCombineXYZ")
+        for i in range(3):
+            self.feed(node.inputs[i], padded[i])
+        return Val(width, node.outputs[0], w=parts[3] if width == 4 else None)
+
+    def math(self, op, *args, clamp=False):
+        args = [self.scalar(a) for a in args]
+        if all(a.const is not None for a in args):
+            value = self.fold(op, [a.const[0] for a in args])
+            if value is not None:
+                return Val.of(min(max(value, 0.0), 1.0) if clamp else value)
+        node = self.new("ShaderNodeMath")
+        node.operation = op
+        node.use_clamp = clamp
+        for i, a in enumerate(args):
+            self.feed(node.inputs[i], a)
+        return Val(1, node.outputs[0])
+
+    @staticmethod
+    def fold(op, a):
+        try:
+            return {
+                "ADD": lambda: a[0] + a[1], "SUBTRACT": lambda: a[0] - a[1], "MULTIPLY": lambda: a[0] * a[1],
+                "DIVIDE": lambda: a[0] / a[1] if a[1] != 0 else 0.0, "MINIMUM": lambda: min(a[0], a[1]),
+                "MAXIMUM": lambda: max(a[0], a[1]), "ABSOLUTE": lambda: abs(a[0]), "SQRT": lambda: math.sqrt(a[0]),
+                "POWER": lambda: a[0] ** a[1], "LESS_THAN": lambda: 1.0 if a[0] < a[1] else 0.0,
+                "GREATER_THAN": lambda: 1.0 if a[0] > a[1] else 0.0, "TRUNC": lambda: float(math.trunc(a[0])),
+                "FLOOR": lambda: float(math.floor(a[0])), "MULTIPLY_ADD": lambda: a[0] * a[1] + a[2],
+            }[op]()
+        except (KeyError, ValueError, OverflowError, ZeroDivisionError):
+            return None
+
+    def vmath(self, op, *args, output=0):
+        node = self.new("ShaderNodeVectorMath")
+        node.operation = op
+        for i, a in enumerate(args):
+            if op == "SCALE" and i == 1:
+                self.feed(node.inputs["Scale"], self.scalar(a))
+            else:
+                self.feed(node.inputs[i], self.vector_part(a))
+        return Val(1 if output == 1 else 3, node.outputs[output])
+
+    def per_component(self, val, fn):
+        """Applies a scalar function to each component (for operations Vector Math lacks)."""
+        parts = [fn(self.component(val, i)) for i in range(min(val.width, 3))]
+        result = self.combine(parts)
+        if val.width == 4:
+            result.width, result.w = 4, fn(self.component(val, 3))
+        else:
+            result.width = val.width
+        return result
+
+    def elementwise(self, a, b, scalar_op, vector_op):
+        width = max(a.width, b.width)
+        if width == 1:
+            return self.math(scalar_op, a, b)
+        if a.const is not None and b.const is not None:
+            ca, cb = self.expand(a, width), self.expand(b, width)
+            values = [self.fold(scalar_op, [x, y]) for x, y in zip(ca, cb)]
+            if None not in values:
+                return Val.of(*values)
+        if vector_op is None:
+            return self.zip_components(a, b, lambda x, y: self.math(scalar_op, x, y))
+        result = self.vmath(vector_op, a, b)
+        result.width = min(width, 3) if width < 4 else 4
+        if width == 4:
+            result.w = self.math(scalar_op, self.component(a, 3) if a.width == 4 else self.scalar(a),
+                                 self.component(b, 3) if b.width == 4 else self.scalar(b))
+        return result
+
+    @staticmethod
+    def expand(val, width):
+        c = val.const
+        return [c[0]] * width if len(c) == 1 else list(c) + [0.0] * (width - len(c))
+
+    def zip_components(self, a, b, fn):
+        width = max(a.width, b.width)
+        parts = [fn(self.component(a, i) if a.width > 1 else a, self.component(b, i) if b.width > 1 else b) for i in range(width)]
+        return self.combine(parts) if width > 1 else parts[0]
+
+    def select(self, condition, when_true, when_false):
+        condition = self.scalar(condition)
+        width = max(when_true.width, when_false.width)
+        if condition.const is not None:
+            return when_true if condition.const[0] != 0 else when_false
+
+        def mix(data_type, a, b):
+            node = self.new("ShaderNodeMix")
+            node.data_type = data_type
+            node.clamp_factor = True
+            ids = {s.identifier: s for s in node.inputs}
+            self.feed(ids["Factor_Float"], condition)
+            suffix = "Float" if data_type == "FLOAT" else "Vector"
+            self.feed(ids["A_" + suffix], a)  # factor 0 -> A (the false branch)
+            self.feed(ids["B_" + suffix], b)
+            return next(s for s in node.outputs if s.identifier == "Result_" + suffix)
+
+        if width == 1:
+            return Val(1, mix("FLOAT", when_false, when_true))
+        result = Val(min(width, 3) if width < 4 else 4, mix("VECTOR", self.vector_part(when_false), self.vector_part(when_true)))
+        if width == 4:
+            result.w = Val(1, mix("FLOAT", self.component(when_false, 3), self.component(when_true, 3)))
+        return result
+
+    # ---- inputs ----
+
+    ATTRIBUTE_LABELS = {
+        "Nw": "World normal", "Nw_n": "World normal (normalised per vertex)", "Tw": "World tangent",
+        "Tw_n": "World tangent (normalised per vertex)", "Bw": "World bitangent",
+        "Bw_n": "World bitangent (normalised per vertex)", "aTexCoord0": "UV0", "aTexCoord1": "UV1",
+        "aColor": "Vertex colour",
+    }
+
+    def attribute(self, name):
+        node = self.new("ShaderNodeAttribute")
+        node.attribute_type = "GEOMETRY"
+        node.attribute_name = name
+        node.label = self.ATTRIBUTE_LABELS.get(name, name)
+        return node
+
+    def transform(self, val, to_camera, point):
+        """World (object space) ↔ the game's view space. Blender's "Camera" space looks down +Z (Cycles' convention,
+        which EEVEE's Vector Transform shares); GL view space looks down −Z, so z is negated on the way in and out."""
+        flip = Val.of(1.0, 1.0, -1.0)
+        node = self.new("ShaderNodeVectorTransform")
+        node.vector_type = "POINT" if point else "VECTOR"
+        node.convert_from, node.convert_to = ("OBJECT", "CAMERA") if to_camera else ("CAMERA", "OBJECT")
+        node.label = ("World → view" if to_camera else "View → world") + (" (point)" if point else "")
+        if to_camera:
+            self.feed(node.inputs[0], self.vector_part(val))
+            result = self.vmath("MULTIPLY", Val(3, node.outputs[0]), flip)
+        else:
+            self.feed(node.inputs[0], self.vmath("MULTIPLY", self.vector_part(val), flip))
+            result = Val(3, node.outputs[0])
+        return result
+
+    def lighting_frame(self, val, to_lighting):
+        """A direction between object space and the lighting frame (see groups.lighting_frame); unchanged without a
+        lighting empty."""
+        if self.lighting_empty is None:
+            return self.vector_part(val)
+        node = self.new("ShaderNodeGroup")
+        node.node_tree = groups.lighting_frame(to_lighting, self.lighting_empty)
+        node.label = "To lighting frame" if to_lighting else "From lighting frame"
+        self.feed(node.inputs[0], self.vector_part(val))
+        return Val(3, node.outputs[0])
+
+    def leaf(self, name, width):
+        if name in self.leaf_cache:
+            return self.leaf_cache[name]
+        value = self.leaf_value(name, width)
+        self.leaf_cache[name] = value
+        return value
+
+    def leaf_value(self, name, width):
+        if name in GEOMETRY:
+            return Val(3, self.attribute(name).outputs["Vector"])
+        if name == "Pw":
+            return Val(3, self.new("ShaderNodeTexCoord").outputs["Object"])
+        if name in ("Pv", "Pv_n"):
+            pv = self.transform(self.leaf("Pw", 3), to_camera=True, point=True)
+            return self.vmath("NORMALIZE", pv) if name == "Pv_n" else pv
+        if name in VIEW_SPACE:
+            return self.transform(self.leaf(VIEW_SPACE[name], 3), to_camera=True, point=False)
+        if name == "linearDepth":
+            # (Pc.w - near) / (far - near); Pc.w = -Pv.z for a perspective projection.
+            depth_row = self.package["uniforms"].get("envView[22]", [0.1, 10000.0, 9999.9, 1 / 9999.9])
+            minus_z = self.math("MULTIPLY", self.component(self.leaf("Pv", 3), 2), Val.of(-1.0))
+            return self.math("MULTIPLY", self.math("SUBTRACT", minus_z, Val.of(depth_row[0])), Val.of(depth_row[3]))
+        if name in ("aTexCoord0", "aTexCoord1"):
+            return Val(4, self.attribute(name).outputs["Vector"], w=Val.of(1.0))
+        if name == "aColor":
+            node = self.attribute(name)
+            return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
+        if name in ("view", "invView", "projView"):
+            return Val.of(0.0)  # matrix names: mulDir/mulPoint read them from the node, not as values
+        if name.startswith("cMat."):
+            return self.parameter(name, width)
+        if name == "dirLightViewDir" and self.package.get("lightingInfo"):
+            # The direction towards the area's light, in view space for the current camera (as the studio computes it
+            # each frame); w is the U at which to read the light colour map.
+            toward = self.lighting_frame(Val.of(*self.package["lightingInfo"]["lightToward"]), to_lighting=False)
+            view = self.vmath("NORMALIZE", self.transform(toward, to_camera=True, point=False))
+            view.sock.node.label = "Light direction (view)"
+            return Val(4, view.sock, w=Val.of(1.0))
+        values = self.package["uniforms"].get(name)
+        if values is not None:
+            values = list(values)
+            if width == 1:
+                return Val.of(values[0])
+            return Val(4, const=tuple((values + [0.0] * 4)[:4]))
+        self.warn(f"no value for input {name}; using 0")
+        return Val.of(*([0.0] * max(width, 1)))
+
+    # ---- material parameters ----
+
+    def parameter(self, name, width):
+        """A cMat value as a group input (colour, vector or float; a vector's w is a separate input when read)."""
+        label = name[len("cMat."):]
+        values = list(self.material["uniforms"].get(name) or [0.0])
+        interface = self.tree.interface
+        if width == 1:
+            item = interface.new_socket(name=label, in_out="INPUT", socket_type="NodeSocketFloat")
+            item.default_value = values[0]
+            self.parameters[name] = (label, None)
+            return Val(1, self.group_input(label).outputs[label])
+        colour = "color" in label or "colour" in label
+        item = interface.new_socket(name=label, in_out="INPUT", socket_type="NodeSocketColor" if colour else "NodeSocketVector")
+        xyz = tuple((values + [0.0] * 4)[:3])
+        item.default_value = xyz + (1.0,) if colour else xyz
+        w_label = None
+        if name in self.reads_w:
+            w_label = label + " W"
+            w_item = interface.new_socket(name=w_label, in_out="INPUT", socket_type="NodeSocketFloat")
+            w_item.default_value = (values + [0.0] * 4)[3]
+        self.parameters[name] = (label, w_label)
+        node = self.group_input(label, *([w_label] if w_label else []))
+        return Val(4, node.outputs[label], w=Val(1, node.outputs[w_label]) if w_label else Val.of(0.0))
+
+    def group_input(self, *names):
+        """A Group Input node next to where its value is used, showing only these sockets."""
+        node = self.new("NodeGroupInput")
+        self.input_nodes.append((node, names))
+        return node
+
+    def hide_unused_inputs(self):
+        for node, names in self.input_nodes:
+            for socket in node.outputs:
+                socket.hide = socket.name not in names
+
+    # ---- textures ----
+
+    def image(self, relative, color_space):
+        return load_image(self.base_dir, relative, color_space)
+
+    def blender_uv(self, coords):
+        """Game UVs have v pointing down the image; Blender's point up."""
+        u, v = self.component(coords, 0), self.component(coords, 1)
+        return self.combine([u, self.math("SUBTRACT", Val.of(1.0), v)])
+
+    def sample(self, symbol, args, lod):
+        sampler = self.material["samplers"].get(symbol, {"engine": "white"})
+        engine = sampler.get("engine")
+        if engine in ("materialCube", "materialSphere"):
+            files, source = self.category_light(engine)
+            if files is None:
+                return Val.of(0.0, 0.0, 0.0, 0.0)  # no sphere map: the studio binds black
+            images = [self.image(f, "Non-Color") for f in files]
+            node = self.new("ShaderNodeGroup")
+            if engine == "materialCube":
+                node.node_tree = groups.cube_sampler(f"SMO Cube ({source})", images)
+                node.label = f"{symbol}: material light cube ({source})"
+                direction = self.vector_part(args[0])
+                if self.lighting_empty is not None:
+                    # Cube coordinates are the world direction with z negated (SMO's cube convention): turn the direction.
+                    flip = Val.of(1.0, 1.0, -1.0)
+                    direction = self.vmath("MULTIPLY", self.lighting_frame(self.vmath("MULTIPLY", direction, flip), to_lighting=True), flip)
+                self.feed(node.inputs["Vector"], direction)
+            else:
+                node.node_tree = groups.sphere_sampler(f"SMO Sphere ({source})", images)
+                node.label = f"{symbol}: material light sphere ({source})"
+                self.feed(node.inputs["Vector"], self.blender_uv(args[0]))
+            self.feed(node.inputs["LOD"], self.scalar(lod) if lod is not None else Val.of(0.0))
+            return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
+        if engine == "directionalLightColor":
+            image = self.image(self.package["environment"]["directionalLightColor"], "Non-Color")
+            if args[0].const is not None:
+                # The game reads it at a fixed texel: evaluate here, as Blender 5.2 samples constant coordinates wrongly.
+                return Val.of(*sample_clamped(image, args[0].const[0], args[0].const[1] if len(args[0].const) > 1 else 0.5))
+            return self.texture(image, args[0], "EXTEND", f"{symbol}: directional light colour")
+        if engine == "black":
+            return Val.of(0.0, 0.0, 0.0, 0.0)
+        if engine == "white" or engine is not None:
+            if engine != "white":
+                self.warn(f"engine sampler {symbol} ({engine}) not supported; white")
+            return Val.of(1.0, 1.0, 1.0, 1.0)
+        texture = self.package["textures"][sampler["texture"]]
+        wrap = sampler.get("wrap", ["repeat", "repeat"])
+        return self.texture(self.image(texture["file"], texture["colorSpace"]), args[0], wrap, f"{symbol}: {sampler['texture']}")
+
+    def category_light(self, kind):
+        """The image files of the material's category light (cube or sphere) and a name for them. Stage lighting has
+        them per category; a category without a cube falls back to Cafe Shader Studio's (as the studio does), one
+        without a sphere map has none."""
+        environment = self.package["environment"]
+        category = self.material.get("category", "")
+        entry = environment.get("categories", {}).get(category) or {}
+        if entry.get(kind):
+            info = self.package.get("lightingInfo") or {}
+            return entry[kind], f"{info.get('stage', 'stage')} {info.get('areaIndex', 0)} {category}"
+        if kind == "materialCube":
+            return environment["materialCube"], "Cafe Shader Studio"
+        return None, None
+
+    # Sampler wrap modes → Image Texture extensions. Mirror-once is approximated by clamping.
+    EXTENSIONS = {"repeat": "REPEAT", "mirror": "MIRROR", "clamp": "EXTEND", "mirrorOnce": "EXTEND"}
+
+    def texture(self, image, coords, wrap, label):
+        """A bilinear sample with the sampler's wrap per axis (u, v), or one extension for both. An Image Texture has
+        one extension, so it takes the first axis that doesn't clamp, and the other axis is wrapped in the coordinates:
+        clamped to half a texel inside the edges (exactly clamp-to-edge), or fract / ping-pong for repeat / mirror (a
+        one-texel seam where it wraps)."""
+        kinds = [self.EXTENSIONS.get(w, "REPEAT") for w in wrap] if isinstance(wrap, (list, tuple)) else [wrap, wrap]
+        extension = next((k for k in kinds if k != "EXTEND"), "EXTEND")
+        node = self.new("ShaderNodeTexImage")
+        node.image = image
+        node.label = label
+        node.interpolation = "Linear"
+        node.extension = extension
+        uv = self.blender_uv(coords)
+        if kinds[0] != extension or kinds[1] != extension:
+            parts = []
+            for axis, (kind, size) in enumerate(zip(kinds, image.size)):
+                c = self.component(uv, axis)
+                if kind != extension:
+                    if kind == "EXTEND":
+                        half = 0.5 / max(size, 1)
+                        c = self.math("MINIMUM", self.math("MAXIMUM", c, Val.of(half)), Val.of(1 - half))
+                    elif kind == "REPEAT":
+                        c = self.math("FRACT", c)
+                    else:
+                        c = self.math("PINGPONG", c, Val.of(1.0))
+                parts.append(c)
+            uv = self.combine(parts)
+        self.feed(node.inputs["Vector"], uv)
+        return Val(4, node.outputs["Color"], w=Val(1, node.outputs["Alpha"]))
+
+    # ---- trace nodes ----
+
+    def build(self):
+        nodes = self.program["nodes"]
+        depth = [0] * len(nodes)
+        for index, node in enumerate(nodes):
+            depth[index] = 1 + max((depth[i] for i in node_inputs(node)), default=0)
+        # Which channel's band each node goes in: the first channel (in CHANNELS order) that reads it.
+        owner = {}
+        roots = [(key, self.program["channels"][key]) for key, _, _ in CHANNELS if key in self.program["channels"]]
+        roots += [("discard", i) for i in self.program.get("discard", [])]
+        for band, root in roots:
+            stack = [root]
+            while stack:
+                i = stack.pop()
+                if i in owner:
+                    continue
+                owner[i] = band
+                stack.extend(node_inputs(nodes[i]))
+        # cMat vectors whose w the program reads get a separate W input.
+        self.reads_w = {nodes[n["a"]]["n"] for n in nodes
+                        if n["k"] == "swz" and "w" in n["m"] and nodes[n["a"]]["k"] == "leaf"
+                        and nodes[n["a"]]["n"].startswith("cMat.")}
+        for index, node in enumerate(nodes):
+            self.column = depth[index]
+            self.band = owner.get(index, "lightBuf")
+            self.vals[index] = self.evaluate(node)
+        return self.vals
+
+    def evaluate(self, node):
+        kind, width = node["k"], node["w"]
+        v = self.vals
+        if kind == "const":
+            return Val.of(node["v"])
+        if kind == "leaf":
+            return self.leaf(node["n"], width)
+        if kind == "sampler":
+            return Val(0, const=(node["n"],))
+        if kind == "swz":
+            return self.swizzle(v[node["a"]], node["m"])
+        if kind == "un":
+            a = v[node["a"]]
+            if node["op"] == "-":
+                if a.width == 1:
+                    return self.math("MULTIPLY", a, Val.of(-1.0))
+                return self.elementwise(a, Val.of(-1.0), "MULTIPLY", "MULTIPLY")
+            if node["op"] == "!":
+                return self.math("SUBTRACT", Val.of(1.0), a)
+            self.warn(f"unary {node['op']} not supported")
+            return Val.of(0.0)
+        if kind == "bin":
+            return self.binary(node["op"], v[node["a"]], v[node["b"]])
+        if kind == "sel":
+            return self.select(v[node["c"]], v[node["t"]], v[node["f"]])
+        if kind == "call":
+            return self.call(node["f"], [v[i] for i in node["a"]], node, width)
+        raise ValueError(kind)
+
+    def swizzle(self, val, mask):
+        if len(mask) == 1:
+            return self.component(val, "xyzw".index(mask))
+        if val.const is not None:
+            return Val.of(*[self.component(val, "xyzw".index(c)).const[0] for c in mask])
+        if mask == "xyzw"[:len(mask)] and val.width >= len(mask):
+            # Leading components in order: the same socket (a 2-vector just ignores z).
+            return val if len(mask) == 4 else Val(len(mask), val.sock)
+        return self.combine([self.component(val, "xyzw".index(c)) for c in mask])
+
+    def binary(self, op, a, b):
+        if op in BINARY_SCALAR and op not in ("&&", "||"):
+            return self.elementwise(a, b, BINARY_SCALAR[op], BINARY_VECTOR.get(op))
+        if op in ("&&", "||"):
+            return self.math(BINARY_SCALAR[op], a, b)
+        if op in ("<", ">", "<=", ">=", "==", "!="):
+            def compare(x, y):
+                if op == "<":
+                    return self.math("LESS_THAN", x, y)
+                if op == ">":
+                    return self.math("GREATER_THAN", x, y)
+                if op == "<=":
+                    return self.math("SUBTRACT", Val.of(1.0), self.math("GREATER_THAN", x, y))
+                if op == ">=":
+                    return self.math("SUBTRACT", Val.of(1.0), self.math("LESS_THAN", x, y))
+                equal = self.math("COMPARE", x, y, Val.of(0.0))
+                return equal if op == "==" else self.math("SUBTRACT", Val.of(1.0), equal)
+            return compare(a, b) if max(a.width, b.width) == 1 else self.zip_components(a, b, compare)
+        if op == "<<" and b.const is not None:
+            return self.math("MULTIPLY", a, Val.of(2.0 ** b.const[0]))
+        if op == ">>" and b.const is not None:
+            return self.math("FLOOR", self.math("DIVIDE", a, Val.of(2.0 ** b.const[0])))
+        self.warn(f"operator {op} not supported")
+        return Val.of(0.0)
+
+    def call(self, f, args, node, width):
+        if f.startswith("texture") or f.startswith("texel"):
+            symbol = args[0].const[0]
+            lod = args[2] if f == "textureLod" and len(args) > 2 else None
+            return self.sample(symbol, args[1:], lod)
+        if f in ("vec2", "vec3", "vec4"):
+            parts = []
+            for a in args:
+                parts += [a] if a.width == 1 else [self.component(a, i) for i in range(a.width)]
+            parts = parts * int(f[-1]) if len(parts) == 1 else parts
+            result = self.combine(parts)
+            result.width = int(f[-1])
+            return result
+        if f == "saturate":
+            if args[0].width == 1:
+                return self.math("ADD", args[0], Val.of(0.0), clamp=True)
+            return self.clamp_vector(args[0], Val.of(0.0), Val.of(1.0))
+        if f == "clamp":
+            if width == 1:
+                return self.math("MINIMUM", self.math("MAXIMUM", args[0], args[1]), args[2])
+            return self.clamp_vector(*args)
+        if f == "normalize":
+            return self.vmath("NORMALIZE", args[0])
+        if f == "dot":
+            return self.vmath("DOT_PRODUCT", args[0], args[1], output=1)
+        if f == "length":
+            return self.vmath("LENGTH", args[0], output=1)
+        if f == "cross":
+            return self.vmath("CROSS_PRODUCT", args[0], args[1])
+        if f in ("mulDir", "mulPoint"):
+            matrix = self.program["nodes"][node["a"][0]]["n"]
+            if matrix in ("view", "invView"):
+                return self.transform(args[1], to_camera=matrix == "view", point=f == "mulPoint")
+            self.warn(f"{f}({matrix}) not supported")
+            return Val.of(0.0, 0.0, 0.0)
+        if f == "mix":
+            return self.select_mix(*args)
+        if f in ("float", "double", "precise"):
+            return args[0]
+        if f == "exp2":
+            return self.map_scalar(args[0], lambda x: self.math("POWER", Val.of(2.0), x))
+        if f == "log2":
+            return self.map_scalar(args[0], lambda x: self.math("LOGARITHM", x, Val.of(2.0)))
+        if f == "step":
+            return self.zip_components(args[1], args[0], lambda x, e: self.math("SUBTRACT", Val.of(1.0), self.math("LESS_THAN", x, e))) \
+                if max(args[0].width, args[1].width) > 1 else self.math("SUBTRACT", Val.of(1.0), self.math("LESS_THAN", args[1], args[0]))
+        if f in SCALAR_FUNCTIONS:
+            op, extra = SCALAR_FUNCTIONS[f]
+            if width == 1:
+                return self.math(op, *args, *[Val.of(e) for e in extra])
+            if f in VECTOR_FUNCTIONS and width <= 3:
+                result = self.vmath(VECTOR_FUNCTIONS[f], *args)
+                result.width = width
+                return result
+            if len(args) == 1:
+                return self.per_component(args[0], lambda x: self.math(op, x, *[Val.of(e) for e in extra]))
+            return self.zip_components(args[0], args[1], lambda x, y: self.math(op, x, y))
+        self.warn(f"function {f} not supported")
+        return Val.of(*([0.0] * max(width, 1)))
+
+    def map_scalar(self, val, fn):
+        return fn(val) if val.width == 1 else self.per_component(val, fn)
+
+    def clamp_vector(self, val, low, high):
+        result = self.vmath("MINIMUM", self.vmath("MAXIMUM", val, low), high)
+        result.width = min(val.width, 3)
+        if val.width == 4:
+            result.width = 4
+            result.w = self.math("MINIMUM", self.math("MAXIMUM", self.component(val, 3), self.scalar(low)), self.scalar(high))
+        return result
+
+    def select_mix(self, a, b, t):
+        """GLSL mix(a, b, t) = a + (b - a) * t."""
+        return self.elementwise(a, self.elementwise(self.elementwise(b, a, "SUBTRACT", "SUBTRACT"), t, "MULTIPLY", "MULTIPLY"), "ADD", "ADD")
+
+
+CHANNEL_AOVS = {
+    "lightBuf": ("smo_lightBuf", "COLOR"),
+    "baseColor": ("smo_baseColor", "COLOR"),
+    "normal": ("smo_normal", "COLOR"),
+    "roughness": ("smo_roughness", "VALUE"),
+    "metalness": ("smo_metalness", "VALUE"),
+}
+
+
+def build_group(name, package, program, material, base_dir, report, lighting_empty=None):
+    """The node group computing one material's channels from its program, with its cMat values as inputs."""
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    builder = MaterialBuilder(group, package, program, material, base_dir, report, lighting_empty)
+    values = builder.build()
+
+    outputs = [(key, label, kind) for key, label, kind in CHANNELS if key in program["channels"]]
+    discards = [values[i] for i in program.get("discard", [])]
+    if discards:
+        outputs.append(DISCARD)
+    for _, label, kind in outputs:
+        group.interface.new_socket(name=label, in_out="OUTPUT", socket_type=kind)
+
+    builder.band = "discard"
+    hit = None
+    for d in discards:
+        hit = d if hit is None else builder.math("MAXIMUM", hit, d)
+
+    bottom, last_column = builder.layout([key for key, _, _ in CHANNELS] + ["discard"])
+    out = group.nodes.new("NodeGroupOutput")
+    out.location = ((last_column + 2) * COLUMN, 0)
+    for key, label, kind in outputs:
+        val = hit if key == "discard" else values[program["channels"][key]]
+        socket = out.inputs[label]
+        if kind == "NodeSocketFloat":
+            builder.feed(socket, builder.scalar(val))
+        else:
+            builder.feed(socket, builder.vector_part(val))
+    builder.hide_unused_inputs()
+    return group, builder.parameters
+
+
+def build_material(name, package, program, material, base_dir, report, lighting_empty=None, role="actor"):
+    """A Blender material showing the light buffer as the studio's Cafe Shader Studio view does: the material's group
+    (its parameters editable on the group node), an Emission of its light buffer, the alpha test, and one AOV per
+    channel (smo_lightBuf, smo_baseColor, ...). Under stage lighting it adds the deferred sun and fog (actors' opaque
+    materials) and the display pass; lighting_empty turns the lighting. A sky (role "sky") gets only the display pass,
+    as the studio draws it outside the G-buffer."""
+    group, _ = build_group(f"SMO {name}", package, program, material, base_dir, report, lighting_empty)
+    mat = bpy.data.materials.new(name)
+    if bpy.app.version < (5, 0, 0):
+        mat.use_nodes = True  # always on (and deprecated) from 5.0
+    tree = mat.node_tree
+    tree.nodes.clear()
+    nodes, links = tree.nodes, tree.links
+
+    node = nodes.new("ShaderNodeGroup")
+    node.node_tree = group
+    node.location = (0, 0)
+    node.width = 260
+    out = nodes.new("ShaderNodeOutputMaterial")
+    out.location = (800, 0)
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (400, 100)
+    emission.inputs["Strength"].default_value = 1.0
+    shader = emission.outputs[0]
+    light = node.outputs["Light Buffer"] if "Light Buffer" in node.outputs else None
+    # Stage lighting: opaque materials (cRenderType 0) also get the deferred directional light, added to the light
+    # buffer as the game's deferred pass does. Translucent ones are drawn after it.
+    info = package.get("lightingInfo")
+    opaque = role == "actor" and material.get("options", {}).get("cRenderType", "0") == "0"
+    if info and opaque and light is not None and {"Base Color", "Normal"} <= set(node.outputs.keys()):
+        sun = nodes.new("ShaderNodeGroup")
+        sun.node_tree = groups.deferred_sun()
+        sun.label = "Deferred sun"
+        sun.location = (350, 350)
+        # A program without a metalness channel packs 0 (the compiler folds a constant-0 source out of the packing).
+        for socket in ("Base Color", "Normal", "Metalness"):
+            if socket in node.outputs:
+                links.new(node.outputs[socket], sun.inputs[socket])
+        sun.inputs["Light Toward"].default_value = info["lightToward"]
+        if lighting_empty is not None:
+            frame = nodes.new("ShaderNodeGroup")
+            frame.node_tree = groups.lighting_frame(False, lighting_empty)
+            frame.label = "Sun direction from the lighting frame"
+            frame.location = (100, 450)
+            frame.inputs[0].default_value = info["lightToward"]
+            links.new(frame.outputs[0], sun.inputs["Light Toward"])
+        sun.inputs["Light Color"].default_value = tuple(info["lightColor"]) + (1.0,)
+        add = nodes.new("ShaderNodeVectorMath")
+        add.operation = "ADD"
+        add.label = "Light buffer + deferred sun"
+        add.location = (550, 250)
+        links.new(light, add.inputs[0])
+        links.new(sun.outputs["Color"], add.inputs[1])
+        light = add.outputs[0]
+        emission.location = (750, 100)
+        out.location = (1150, 0)
+    if info and light is not None:
+        # Then, as the game: fog over opaque pixels (translucent ones are drawn after it), and the HDR compose
+        # (exposure, tone curve, colour correction) over everything. Both groups are shared per package.
+        environment = package["environment"]
+        label = f"{info['stage']} {info['areaIndex']}"
+        if opaque:
+            sky = [load_image(base_dir, f, "Non-Color") for f in environment.get("stageCube", [])]
+            fog_node = nodes.new("ShaderNodeGroup")
+            fog_node.node_tree = groups.fog(f"SMO Fog ({label})", info["fog"], info["yFog"], info.get("heightFog", False),
+                                            info.get("elevation", 0.0), sky, lighting_empty)
+            fog_node.label = "Fog"
+            fog_node.location = (750, 300)
+            links.new(light, fog_node.inputs["Color"])
+            light = fog_node.outputs["Color"]
+        lut = load_image(base_dir, environment["colorCorrection"], "Non-Color") if environment.get("colorCorrection") else None
+        display_node = nodes.new("ShaderNodeGroup")
+        display_node.node_tree = groups.display(f"SMO Display ({label})", info["toneMap"], lut)
+        display_node.label = "Display (exposure, tone curve, colour correction)"
+        display_node.location = (950, 300)
+        links.new(light, display_node.inputs["Color"])
+        light = display_node.outputs["Color"]
+        emission.location = (1150, 100)
+        out.location = (1550, 0)
+    if light is not None:
+        links.new(light, emission.inputs["Color"])
+
+    if "Discard" in node.outputs:
+        alpha = nodes.new("ShaderNodeMath")
+        alpha.operation = "SUBTRACT"
+        alpha.inputs[0].default_value = 1.0
+        alpha.location = (400, -100)
+        links.new(node.outputs["Discard"], alpha.inputs[1])
+        mix = nodes.new("ShaderNodeMixShader")
+        mix.location = (600, 0)
+        transparent = nodes.new("ShaderNodeBsdfTransparent")
+        transparent.location = (400, -250)
+        links.new(alpha.outputs[0], mix.inputs[0])
+        links.new(transparent.outputs[0], mix.inputs[1])
+        links.new(shader, mix.inputs[2])
+        shader = mix.outputs[0]
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "DITHERED"
+    links.new(shader, out.inputs["Surface"])
+
+    labels = {key: label for key, label, _ in CHANNELS}
+    for row, (channel, (aov_name, aov_type)) in enumerate(CHANNEL_AOVS.items()):
+        if labels[channel] not in node.outputs:
+            continue
+        aov = nodes.new("ShaderNodeOutputAOV")
+        aov.aov_name = aov_name
+        aov.location = (800, -200 - row * 120)
+        links.new(node.outputs[labels[channel]], aov.inputs["Color" if aov_type == "COLOR" else "Value"])
+    return mat

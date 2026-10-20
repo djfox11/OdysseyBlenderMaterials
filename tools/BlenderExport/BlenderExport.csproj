@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Exports an SMO actor as a package for the Blender extension.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OdysseyBlenderMaterials.Export\OdysseyBlenderMaterials.Export.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The Cafe Shader Studio checkout (OdysseyParticleStudio's submodule), for the "css" lighting resources. -->
+    <AssemblyMetadata Include="CafeShaderStudio" Value="$(OpsDir)external\Cafe-Shader-Studio" />
+  </ItemGroup>
+</Project>
