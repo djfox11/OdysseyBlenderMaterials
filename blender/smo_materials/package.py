@@ -9,6 +9,7 @@ import struct
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
 from . import compositor, graph, groups
@@ -89,13 +90,13 @@ def load(path, report=print):
         for child in lighting.children:
             child.empty_display_size = size * 0.75
     if sky:
-        place_sky(sky, lighting, camera)
+        place_sky(sky, lighting, camera, collection)
     if info:
         compositor.setup(bpy.context.scene, package, base_dir, lighting, camera, graph.load_image, report)
     return objects + sky, camera, package
 
 
-def apply(path, objects, inputs, unit=1.0, report=print, collection=None):
+def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_layers=(), sky_scenery=()):
     """Puts the package's materials on objects another importer made (e.g. one written with smo-materials
     --no-meshes): each material slot whose material is named like one of the package's (Blender's .001 suffixes
     ignored) gets that material, rebuilt to read standard data (graph.MeshInputs); an object with an smo_archive custom
@@ -104,7 +105,9 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None):
     the mesh). unit is the meshes' Blender units per game unit. Stage lighting brings the lighting empty, the sky
     (following the scene's camera) and the compositor stage, as an import does, into collection (a new one when None;
     skies already there are replaced); the importer's own objects of the sky's archive are hidden in its favour.
-    Returns the number of slots set."""
+    sky_layers are the importer's other camera-following sky objects (a stage's cloud domes and sun) and sky_scenery
+    its distant scenery: the sky is drawn beyond both, as the game draws it (place_sky). Returns the number of slots
+    set."""
     path = Path(path)
     package = read_package(path)
     base_dir = path.parent
@@ -182,9 +185,9 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None):
     sky_meshes = [m for m in package["meshes"] if m.get("role") == "sky"]
     for old in [o for o in collection.objects if o.get("smo_role") == "sky"]:
         bpy.data.objects.remove(old)
+    sky = []
     if sky_meshes:
         data = (base_dir / package["binary"]).read_bytes()
-        sky = []
         for mesh_info in sky_meshes:
             material = package["materials"][mesh_info["material"]]
             program = package["programs"][str(material["program"])]
@@ -196,7 +199,9 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None):
             obj.matrix_world = GAME_TO_BLENDER
             collection.objects.link(obj)
             sky.append(obj)
-        place_sky(sky, lighting, scene.camera)
+    layers = [o for o in sky_layers if not o.get("smo_hidden_for_sky")]
+    if sky or layers:
+        place_sky(sky, lighting, scene.camera, collection, layers, sky_scenery)
     if info:
         compositor.setup(scene, package, base_dir, lighting, scene.camera, graph.load_image, report)
     return applied
@@ -233,25 +238,89 @@ def lighting_empty(info, collection):
 
 
 SKY_FOLLOW = "SMO follow camera"
+SKY_LAYER = "SMO sky layer"  # an importer's sky object's Child Of constraint, onto the rig
+SKY_RIG = "smo_sky_rig"
 
 
-def place_sky(objects, lighting, camera):
-    """The sky as the studio draws it, behind everything: centred on the camera (it stands for infinitely far away),
-    scaled to half the camera's far clip, turned with the lighting empty, and casting no shadows. The add-on keeps it
-    on the scene's active camera (follow_active_camera); with no camera it stays at the origin, at game size."""
-    radius = max(max(o.dimensions) for o in objects) * 0.5
-    unit = float(bpy.context.scene.get(groups.UNIT_PROPERTY, 1.0))
+# How far beyond the distant scenery the sky's layers go, and the sky beyond them.
+SKY_LAYER_MARGIN = 1.1
+SKY_DOME_MARGIN = 1.05
+
+
+def place_sky(objects, lighting, camera, collection, layers=(), scenery=()):
+    """The sky as the game draws it: behind everything, centred on the camera (it stands for infinitely far away).
+    objects are the package's sky meshes; layers an importer's other camera-following sky objects (a stage's cloud
+    domes and sun), placed around the origin; scenery its distant scenery, which stays put. The game draws the sky
+    pass first, whatever the models' sizes (Mushroom Kingdom's sky dome is smaller than its clouds), so here each
+    layer's model is scaled about the camera to start just beyond the scenery, and the sky dome to enclose them all:
+    scaled about its centre, a camera-centred model looks the same, only farther. They hang from one rig empty that
+    follows the scene's active camera (follow_active_camera) and turns with the lighting empty; the rig shrinks the sky
+    to fit within half the camera's far clip when it would reach past it, and with no camera stays at the origin. Sky
+    objects cast no shadows."""
+    scene = bpy.context.scene
+    unit = float(scene.get(groups.UNIT_PROPERTY, 1.0))
+    rig = next((o for o in collection.objects if o.get(SKY_RIG)), None)
+    if rig is None:
+        rig = bpy.data.objects.new("SMO Sky", None)
+        rig[SKY_RIG] = True
+        rig.empty_display_type = "PLAIN_AXES"
+        collection.objects.link(rig)
+        rig.constraints.new("COPY_LOCATION").name = SKY_FOLLOW
+    rig.parent = lighting
+    rig.matrix_parent_inverse = Matrix.Identity(4)
+    rig.matrix_basis = Matrix.Identity(4)
+
+    reach = max((_distances(o, _placement(o))[1] for o in scenery), default=0.0)
+    groups_by_model = {}
+    for obj in layers:
+        groups_by_model.setdefault(obj.data.get(MESH_ARCHIVE_PROPERTY) or obj.name, []).append(obj)
+    outermost = reach
+    for members in groups_by_model.values():
+        spans = [_distances(o, _placement(o)) for o in members]
+        nearest, farthest = min(n for n, _ in spans), max(f for _, f in spans)
+        factor = max(1.0, SKY_LAYER_MARGIN * reach / nearest) if nearest > 0 else 1.0
+        outermost = max(outermost, farthest * factor)
+        for obj in members:
+            child = obj.constraints.get(SKY_LAYER) or obj.constraints.new("CHILD_OF")
+            child.name = SKY_LAYER
+            child.target = rig
+            child.inverse_matrix = Matrix.Scale(factor, 4)  # about the rig: the camera
+            obj["smo_sky_layer"] = True
+
+    base = Matrix.Scale(unit, 4) @ GAME_TO_BLENDER
+    dome = max((_distances(o, base)[1] for o in objects), default=0.0)
+    dome_scale = max(1.0, SKY_DOME_MARGIN * outermost / dome) if dome > 0 else 1.0
     for obj in objects:
-        if lighting is not None:
-            obj.parent = lighting
+        obj.parent = rig
         obj.matrix_parent_inverse = Matrix.Identity(4)
-        obj.matrix_basis = Matrix.Scale(unit, 4) @ GAME_TO_BLENDER
-        obj["smo_sky_radius"] = radius
-        follow = obj.constraints.new("COPY_LOCATION")
-        follow.name = SKY_FOLLOW
+        obj.matrix_basis = Matrix.Scale(dome_scale, 4) @ base
+    for obj in (*objects, *layers):
         if hasattr(obj, "visible_shadow"):
             obj.visible_shadow = False
-    follow_active_camera(bpy.context.scene, camera, force=True)
+    rig["smo_sky_radius"] = max(dome * dome_scale, outermost, 1e-6)  # the farthest sky vertex from the rig, at scale 1
+    follow_active_camera(scene, camera, force=True)
+
+
+def _placement(obj):
+    """obj's world matrix from its parents' transforms, leaving out constraints (the sky layer's own)."""
+    matrix = obj.matrix_basis
+    while obj.parent is not None:
+        matrix = obj.parent.matrix_basis @ obj.matrix_parent_inverse @ matrix
+        obj = obj.parent
+    return matrix
+
+
+def _distances(obj, matrix):
+    """The nearest and farthest of obj's vertices from the origin under matrix."""
+    mesh = obj.data
+    count = len(mesh.vertices)
+    if count == 0:
+        return 0.0, 0.0
+    points = np.empty(count * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", points)
+    points = points.reshape(-1, 3) @ np.array(matrix.to_3x3()).T + np.array(matrix.translation)
+    lengths = np.sqrt((points * points).sum(axis=1))
+    return float(lengths.min()), float(lengths.max())
 
 
 # The camera (name, far clip) each scene's skies last followed: depsgraph updates with no camera change return at once.
@@ -259,9 +328,9 @@ _followed = {}
 
 
 def follow_active_camera(scene, camera=None, force=False):
-    """Moves the scene's skies onto its active camera (or camera): the follow constraint's target, and the scale that
-    puts the sky at half that camera's far clip. Returns at once when that camera hasn't changed since (unless force),
-    so it can run on every depsgraph update of a large scene."""
+    """Moves the scene's sky rigs onto its active camera (or camera): the follow constraint's target, and the scale
+    that keeps the sky within half that camera's far clip (game size when it fits). Returns at once when that camera
+    hasn't changed since (unless force), so it can run on every depsgraph update of a large scene."""
     camera = camera or scene.camera
     if camera is None or camera.type != "CAMERA":
         return
@@ -271,13 +340,25 @@ def follow_active_camera(scene, camera=None, force=False):
     _followed[scene.name] = state
     compositor.retarget_camera(camera)
     for obj in scene.objects:
-        if obj.get("smo_role") != "sky" or (follow := obj.constraints.get(SKY_FOLLOW)) is None:
+        if obj.get(SKY_RIG):
+            radius = obj.get("smo_sky_radius", 1.0)
+            scale = min(1.0, 0.5 * camera.data.clip_end / radius)
+        elif obj.get("smo_role") == "sky" and obj.constraints.get(SKY_FOLLOW) is not None:
+            # A sky placed before the rig (version 0.6 and earlier): each mesh follows by itself.
+            scale = 0.5 * camera.data.clip_end / max(obj.get("smo_sky_radius", 1.0), 1e-6)
+        else:
             continue
-        if follow.target is not camera:
+        follow = obj.constraints.get(SKY_FOLLOW)
+        if follow is not None and follow.target is not camera:
             follow.target = camera
-        scale = 0.5 * camera.data.clip_end / max(obj.get("smo_sky_radius", 1.0), 1e-6)
         if abs(obj.scale[0] - scale) > 1e-6 * scale:
             obj.scale = (scale, scale, scale)
+
+
+def sky_radius(collection):
+    """The game-size radius of the sky placed in collection (the farthest sky vertex), or None."""
+    rig = next((o for o in collection.objects if o.get(SKY_RIG)), None)
+    return float(rig["smo_sky_radius"]) if rig is not None else None
 
 
 def floats(data, offset, count):
