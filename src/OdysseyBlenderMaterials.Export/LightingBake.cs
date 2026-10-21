@@ -133,14 +133,32 @@ public static class LightingBake
 
     public static BakedLighting Bake(GameRomFs romFs, string stage, int areaIndex, IReadOnlyCollection<string> categories, TextWriter log)
     {
-        using var window = OpenContext();
-
-        var notes = new List<string>();
         var graphics = GraphicsLibrary.Load(romFs);
         var areas = graphics.GetStageAreas(stage);
         if (areas.Count == 0)
             throw new InvalidDataException($"{stage} has no graphics areas.");
-        var area = areas[Math.Clamp(areaIndex, 0, areas.Count - 1)];
+        areaIndex = Math.Clamp(areaIndex, 0, areas.Count - 1);
+        return Bake(romFs, graphics, stage, areaIndex, areas[areaIndex], categories, log);
+    }
+
+    /// <summary>
+    /// A graphics preset by name, as the studio's "Area preset" lighting sets it: unturned (base angle zero), with no
+    /// stage. The package's lighting names the preset as its stage.
+    /// </summary>
+    public static BakedLighting BakePreset(GameRomFs romFs, string presetName, IReadOnlyCollection<string> categories, TextWriter log)
+    {
+        var graphics = GraphicsLibrary.Load(romFs);
+        if (graphics.GetPreset(presetName) == null)
+            throw new InvalidDataException($"there is no graphics preset {presetName}.");
+        return Bake(romFs, graphics, presetName, 0, new GraphicsArea("", presetName, "", null, Vector3.Zero), categories, log);
+    }
+
+    private static BakedLighting Bake(GameRomFs romFs, GraphicsLibrary graphics, string stage, int areaIndex, GraphicsArea area,
+        IReadOnlyCollection<string> categories, TextWriter log)
+    {
+        using var window = OpenContext();
+
+        var notes = new List<string>();
         var preset = graphics.GetPreset(area.PresetName) ?? throw new InvalidDataException($"preset {area.PresetName} not found");
 
         using var agl = new AglShaderLibrary(romFs);

@@ -58,6 +58,9 @@ public static class PackageExporter
     /// <summary>The package format: 2 keys programs as strings, has mesh roles, shaderArchive, actors and cacheKey.</summary>
     public const int FormatVersion = 2;
 
+    /// <summary>The <c>--lighting</c> prefix naming a graphics preset rather than a stage: <c>preset:&lt;name&gt;</c>.</summary>
+    public const string PresetPrefix = "preset:";
+
     public static void Export(GameRomFs romFs, PackageOptions options, TextWriter log)
     {
         string root = options.OutputDirectory;
@@ -76,11 +79,12 @@ public static class PackageExporter
             {
                 var actor = ActorLoader.Load(romFs, EffectDatabase.Empty, archive);
                 string? actorAction = options.Action ?? MeshExport.DefaultAction(actor);
-                var posed = MeshExport.Pose(actor, actorAction, options.Frame);
+                // Without meshes, every mesh's material: the importer brings in the hidden ones too.
+                var posed = MeshExport.Pose(actor, actorAction, options.Frame, includeHidden: !options.Meshes);
                 meshes.AddRange(posed);
                 actors.Add(new JsonObject { ["archive"] = actor.Name, ["action"] = actorAction, ["meshes"] = posed.Count });
                 action ??= actorAction;
-                log.WriteLine($"{actor.Name}: {posed.Count} visible meshes, action {actorAction ?? "(none)"} frame {options.Frame}");
+                log.WriteLine($"{actor.Name}: {posed.Count} {(options.Meshes ? "visible " : "")}meshes, action {actorAction ?? "(none)"} frame {options.Frame}");
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or KeyNotFoundException)
             {
@@ -95,13 +99,20 @@ public static class PackageExporter
         BakedLighting? baked = null;
         if (!options.Lighting.Equals("css", StringComparison.OrdinalIgnoreCase))
         {
-            var spec = options.Lighting.Split('/');
-            // <Stage>[/<area index>] or <Stage>/scenario<n> (the area the Odyssey Toolkit picks for that scenario).
-            int areaIndex = spec.Length > 1 && spec[1].StartsWith("scenario", StringComparison.OrdinalIgnoreCase)
-                            && int.TryParse(spec[1]["scenario".Length..], out int scenario)
-                ? LightingBake.ScenarioAreaIndex(romFs, spec[0], scenario)
-                : spec.Length > 1 && int.TryParse(spec[1], out int a) ? a : 0;
-            baked = LightingBake.Bake(romFs, spec[0], areaIndex, categories, log);
+            if (options.Lighting.StartsWith(PresetPrefix, StringComparison.Ordinal))
+            {
+                baked = LightingBake.BakePreset(romFs, options.Lighting[PresetPrefix.Length..], categories, log);
+            }
+            else
+            {
+                var spec = options.Lighting.Split('/');
+                // <Stage>[/<area index>] or <Stage>/scenario<n> (the area the Odyssey Toolkit picks for that scenario).
+                int areaIndex = spec.Length > 1 && spec[1].StartsWith("scenario", StringComparison.OrdinalIgnoreCase)
+                                && int.TryParse(spec[1]["scenario".Length..], out int scenario)
+                    ? LightingBake.ScenarioAreaIndex(romFs, spec[0], scenario)
+                    : spec.Length > 1 && int.TryParse(spec[1], out int a) ? a : 0;
+                baked = LightingBake.Bake(romFs, spec[0], areaIndex, categories, log);
+            }
             foreach (var note in baked.Notes)
                 log.WriteLine($"  lighting: {note}");
         }

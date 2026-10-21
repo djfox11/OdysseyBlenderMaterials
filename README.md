@@ -56,7 +56,7 @@ dotnet test
 ## Exporting an actor and importing it in Blender
 
 ```powershell
-dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>]] [--action <name>] [--frame <n>] [--camera studio.json] [--no-meshes]
+dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>|/scenario<n>]|preset:<name>] [--action <name>] [--frame <n>] [--camera studio.json] [--no-meshes]
 ```
 
 writes `package.json`, `mesh.bin`, textures and lighting images. Install `blender/smo_materials` as an extension
@@ -96,7 +96,7 @@ dotnet publish tools/SmoMaterials -c Release -o out/publish -p:DebugType=None
 ```
 
 ```text
-smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>]]
+smo-materials export <romfs> <out dir> <archive>[,<archive>...|@list.txt] [--lighting css|<Stage>[/<area>|/scenario<n>]|preset:<name>]
               [--no-meshes] [--action <name>] [--frame <n>] [--camera <capture-info.json>] [--force] [--json]
 smo-materials check-gl [--json]
 smo-materials version [--json]
@@ -106,6 +106,10 @@ smo-materials version [--json]
   textures shared). An archive that can't be read is skipped and listed (`skipped`), not fatal.
 - An existing package with the same cache key (tool, format, romfs, archives, options) is kept (`cached`, about
   0.1 s) unless `--force`.
+- Lighting: `css` (Cafe Shader Studio's neutral cube and light), a stage's graphics area (`<Stage>/<area index>`), the
+  area the Odyssey Toolkit picks for a scenario (`<Stage>/scenario<n>`), or a graphics preset by name
+  (`preset:<name>`, unturned).
+- `--no-meshes` exports every mesh's material, the ones hidden in the default animation too.
 - Stage lighting needs OpenGL 4.5; `check-gl` says whether this machine has it, and `css` lighting needs no GPU.
 - Exit codes: 0 done, 1 usage, 2 failed, 3 no OpenGL 4.5. With `--json` the last line is
   `{"status": "ok" | "cached" | "error" | "no-opengl", "package": …, "materials": …, "skipped": …}`.

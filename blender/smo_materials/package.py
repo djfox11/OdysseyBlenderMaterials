@@ -96,6 +96,8 @@ def load(path, report=print):
         place_sky(sky, lighting, camera, collection)
     if info:
         compositor.setup(bpy.context.scene, package, base_dir, lighting, camera, graph.load_image, report)
+    elif compositor.remove(bpy.context.scene):
+        report("took the stage fog and tone mapping out of the compositor: this package has no stage lighting")
     return objects + sky, camera, package
 
 
@@ -212,6 +214,8 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_la
         sun_shadow_lamp(info, lighting, collection, receivers)
     if info:
         compositor.setup(scene, package, base_dir, lighting, scene.camera, graph.load_image, report)
+    elif compositor.remove(scene):
+        report("took the stage fog and tone mapping out of the compositor: this package has no stage lighting")
     return applied
 
 

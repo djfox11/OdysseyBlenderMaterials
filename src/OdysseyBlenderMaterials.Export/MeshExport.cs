@@ -32,7 +32,9 @@ public static class MeshExport
     public static string? DefaultAction(Actor actor) =>
         actor.Body.AnimationNames.Contains("Wait") ? "Wait" : actor.Body.AnimationNames.FirstOrDefault();
 
-    public static List<PosedMesh> Pose(Actor actor, string? action, float frame)
+    /// <param name="includeHidden">Also the meshes the visibility state hides (an importer that brings in every mesh
+    /// wants all their materials).</param>
+    public static List<PosedMesh> Pose(Actor actor, string? action, float frame, bool includeHidden = false)
     {
         var meshes = new List<PosedMesh>();
         var body = actor.Body;
@@ -42,7 +44,7 @@ public static class MeshExport
         if (animation != null)
             bodyPose.Apply(animation, bodyFrame);
         var bodyVisibility = Visibility(actor, body, action, frame, animation != null ? bodyFrame : null);
-        Add(body, bodyPose, Matrix4x4.Identity, bodyVisibility, meshes);
+        Add(body, bodyPose, Matrix4x4.Identity, bodyVisibility, includeHidden, meshes);
 
         foreach (var part in actor.Parts)
         {
@@ -52,7 +54,7 @@ public static class MeshExport
                 partPose.Apply(partAnimation, partAnimation.NormalizeFrame(frame));
             int joint = part.JointName != null ? body.Model.Skeleton.IndexOf(part.JointName) : -1;
             var world = joint >= 0 ? part.LocalTransform * bodyPose.World[joint] : part.LocalTransform;
-            Add(part.Model, partPose, world, Visibility(actor, part.Model, action, frame, null), meshes);
+            Add(part.Model, partPose, world, Visibility(actor, part.Model, action, frame, null), includeHidden, meshes);
         }
         return meshes;
     }
@@ -68,14 +70,15 @@ public static class MeshExport
         return output;
     }
 
-    private static void Add(ActorModel owner, Pose pose, Matrix4x4 world, Dictionary<string, bool> visibility, List<PosedMesh> into)
+    private static void Add(ActorModel owner, Pose pose, Matrix4x4 world, Dictionary<string, bool> visibility, bool includeHidden,
+        List<PosedMesh> into)
     {
         var model = owner.Model;
         var source = model.Source ?? throw new InvalidDataException($"{owner.ArchiveName}: model has no BFRES source");
         foreach (var mesh in model.Meshes)
         {
             var bone = model.Skeleton.Bones[mesh.Bone];
-            if (!(visibility.TryGetValue(bone.Name, out bool visible) ? visible : bone.Visible))
+            if (!includeHidden && !(visibility.TryGetValue(bone.Name, out bool visible) ? visible : bone.Visible))
                 continue;
             var shape = mesh.Source ?? throw new InvalidDataException($"{mesh.Name}: no BFRES shape");
             into.Add(Skin(owner, source, shape, mesh, model.Skeleton, pose, world));

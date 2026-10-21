@@ -387,6 +387,25 @@ def setup(scene, package, base_dir, empty, camera, load_image, report):
         links.new(stage.outputs["Image"], viewer.inputs[0])
 
 
+def remove(scene):
+    """Takes the stage group out of the scene's compositor (for a package without stage lighting: the newest lighting
+    wins), reconnecting what fed it to what it fed. Returns whether there was one."""
+    tree = scene.compositing_node_group if NEW_API else (scene.node_tree if scene.use_nodes else None)
+    if tree is None:
+        return False
+    stage = next((n for n in tree.nodes if n.type == "GROUP" and n.node_tree and n.node_tree.name.startswith("SMO Stage")), None)
+    if stage is None:
+        return False
+    image = stage.inputs["Image"]
+    source = image.links[0].from_socket if image.is_linked else None
+    targets = [link.to_socket for link in stage.outputs["Image"].links]
+    tree.nodes.remove(stage)
+    if source is not None:
+        for target in targets:
+            tree.links.new(source, target)
+    return True
+
+
 def ensure_passes(scene):
     """The passes the stage group reads: Depth, Position and the smo_fog AOV. smo_fog is a colour AOV (white where
     fog applies): Blender 5 stops filling a value AOV once a colour AOV is added after the materials exist."""
