@@ -84,6 +84,9 @@ def load(path, report=print):
         collection.objects.link(obj)
         (sky if obj["smo_role"] == "sky" else objects).append(obj)
 
+    receivers = [o for o in objects if any(s.material and s.material.get("smo_sun_shadow") for s in o.material_slots)]
+    if info and receivers:
+        sun_shadow_lamp(info, lighting, collection, receivers)
     if lighting is not None:
         size = max((max(o.dimensions) for o in objects), default=100.0)
         lighting.empty_display_size = size * 0.75
@@ -131,6 +134,7 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_la
         if roles.get(key, "actor") == "actor":
             by_name.setdefault(material["name"], []).append(key)
     built, missing, reported, applied = {}, set(), set(), 0
+    receivers = []
     # A mesh without the colour attribute gets a variant reading white (EEVEE would read black), when its program
     # reads vertex colour at all.
     uncoloured = graph.MeshInputs(inputs.standard, inputs.uv_maps, None, inputs.tangent)
@@ -177,6 +181,8 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_la
                 built[variant]["smo_source_name"] = source
             slot.material = built[variant]
             applied += 1
+            if built[variant].get("smo_sun_shadow") and (not receivers or receivers[-1] is not obj):
+                receivers.append(obj)
     if missing:
         report(f"no package material for: {', '.join(sorted(missing))}")
     if hidden:
@@ -202,6 +208,8 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_la
     layers = [o for o in sky_layers if not o.get("smo_hidden_for_sky")]
     if sky or layers:
         place_sky(sky, lighting, scene.camera, collection, layers, sky_scenery)
+    if info and receivers:  # an empty light-linking collection would light everything
+        sun_shadow_lamp(info, lighting, collection, receivers)
     if info:
         compositor.setup(scene, package, base_dir, lighting, scene.camera, graph.load_image, report)
     return applied
@@ -235,6 +243,59 @@ def lighting_empty(info, collection):
     arrow.hide_select = True  # shows the sun; rotate SMO Lighting to turn it
     collection.objects.link(arrow)
     return empty
+
+
+SHADOW_LAMP = "smo_sun_shadow"
+SHADOW_RECEIVERS = "SMO Sun Shadow Receivers"
+SHADOW_TEXEL = 10.0  # game units (10 cm)
+
+
+def sun_shadow_lamp(info, lighting, collection, receivers):
+    """The lamp whose shadow game-shader materials take as the sun's (groups.sun_shadow): a strong sun along the
+    game's, turning with the lighting empty, light-linked to receivers only (meshes whose materials take the sun's
+    shadow), so other meshes don't see it and EEVEE spends no shadow pages on them. The scene's one lamp is shared
+    and gains the new receivers. Its Angle sets how soft the shadows are; shadow texels are kept to 10 game units
+    (10 cm) or coarser, as finer ones overflow EEVEE's shadow pool on a whole stage."""
+    scene = bpy.context.scene
+    toward = info["lightToward"]
+    rotation = Vector((0, 0, 1)).rotation_difference(Vector((toward[0], -toward[2], toward[1]))).to_euler()
+    lamp = next((o for o in scene.objects if o.get(SHADOW_LAMP)), None)
+    if lamp is None:
+        data = bpy.data.lights.new("SMO Sun Shadow", "SUN")
+        data.energy = groups.SHADOW_SUN_STRENGTH
+        data.angle = math.radians(1.0)
+        lamp = bpy.data.objects.new("SMO Sun Shadow", data)
+        lamp[SHADOW_LAMP] = True
+        lamp.hide_select = True  # turn it with the lighting empty
+        collection.objects.link(lamp)
+    lamp.data.shadow_maximum_resolution = max(lamp.data.shadow_maximum_resolution,
+                                              SHADOW_TEXEL * float(scene.get(groups.UNIT_PROPERTY, 1.0)))
+    lamp.parent = lighting
+    lamp.matrix_parent_inverse = Matrix.Identity(4)
+    lamp.rotation_euler = rotation
+    receiving = lamp.light_linking.receiver_collection
+    if receiving is None:
+        receiving = bpy.data.collections.get(SHADOW_RECEIVERS) or bpy.data.collections.new(SHADOW_RECEIVERS)
+        lamp.light_linking.receiver_collection = receiving
+    for obj in receivers:
+        if receiving.objects.get(obj.name) is None:
+            receiving.objects.link(obj)
+    if groups.SHADOWS_PROPERTY not in scene:
+        scene[groups.SHADOWS_PROPERTY] = 1.0
+    set_sun_shadows(scene, bool(scene[groups.SHADOWS_PROPERTY]))
+    return lamp
+
+
+def set_sun_shadows(scene, enabled):
+    """Turns the game-shader materials' sun shadows on or off (the scene property their shadow groups read, and the
+    lamp they measure)."""
+    scene[groups.SHADOWS_PROPERTY] = 1.0 if enabled else 0.0
+    for obj in scene.objects:
+        if obj.get(SHADOW_LAMP):
+            obj.hide_render = obj.hide_viewport = not enabled
+    scene.update_tag()
+    if bpy.context.view_layer is not None:
+        bpy.context.view_layer.update()  # the shadow groups' drivers, before a script renders
 
 
 SKY_FOLLOW = "SMO follow camera"

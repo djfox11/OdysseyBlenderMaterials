@@ -27,6 +27,7 @@ from smo_materials import package  # noqa: E402  (after the factory reset, which
 
 messages = []
 objects, camera, data = package.load(package_path, report=messages.append)
+package.set_sun_shadows(bpy.context.scene, False)  # the studio draws no sun shadows
 for m in messages:
     print("note:", m)
 

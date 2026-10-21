@@ -886,6 +886,9 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
     return group, builder.parameters
 
 
+# Whether lit materials take the sun's shadow from EEVEE (groups.sun_shadow); False builds them without it.
+SUN_SHADOWS = True
+
 # Forward translucent blend modes (forward_xlu) as the builder draws them.
 FORWARD_BLEND = {"Opa": "opaque", "Blend": "blend", "Add": "add", "Mul": "multiply"}
 
@@ -964,6 +967,18 @@ def build_material(name, package, program, material, base_dir, report, lighting_
             frame.location = (100, 450)
             frame.inputs[0].default_value = info["lightToward"]
             links.new(frame.outputs[0], sun.inputs["Light Toward"])
+        if SUN_SHADOWS:
+            # The sun's shadow, from EEVEE (the SMO Sun Shadow lamp: package.sun_shadow_lamp).
+            shadow = nodes.new("ShaderNodeGroup")
+            shadow.node_tree = groups.sun_shadow(bpy.context.scene)
+            shadow.label = "Sun shadow"
+            shadow.location = (100, 650)
+            if lighting_empty is not None:
+                links.new(frame.outputs[0], shadow.inputs["Light Toward"])
+            else:
+                shadow.inputs["Light Toward"].default_value = info["lightToward"]
+            links.new(shadow.outputs["Shadow"], sun.inputs["Shadow"])
+            mat["smo_sun_shadow"] = True  # its meshes receive the SMO Sun Shadow lamp (package.sun_shadow_lamp)
         sun.inputs["Light Color"].default_value = tuple(info["lightColor"]) + (1.0,)
         add = nodes.new("ShaderNodeVectorMath")
         add.operation = "ADD"

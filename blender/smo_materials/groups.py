@@ -282,6 +282,10 @@ def _vector_group(name):
 
 
 UNIT_PROPERTY = "smo_game_unit"
+# Sun shadows: the scene property that turns them on (1) or off (0), and the strength of the light-linked sun whose
+# shadow the materials measure (strong, so the world and other lights barely register next to it).
+SHADOWS_PROPERTY = "smo_sun_shadows"
+SHADOW_SUN_STRENGTH = 10000.0
 
 
 def game_space(to_game, point, scene):
@@ -447,4 +451,76 @@ def sphere_sampler(name, images):
     color, alpha = _sample_mips(b, images, split.outputs[0], split.outputs[1], inputs.outputs["LOD"], wrap_u=False)
     group.links.new(color, outputs.inputs["Color"])
     group.links.new(alpha, outputs.inputs["Alpha"])
+    return group
+
+
+def sun_shadow(scene, name="SMO Sun Shadow"):
+    """The game's sun shadow, from EEVEE's: a white diffuse surface lit only by the SMO Sun Shadow lamp (strong and
+    light-linked to the game-shader objects, shining along the game's sun), through Shader to RGB, divided by what it
+    would be unshadowed (strength · N·L / π) and clamped to 0..1. Emission materials receive no shadows, so this is
+    how they get one. Input: Light Toward (game space, the deferred sun's). Output: Shadow (1 = lit), 1 everywhere
+    while the scene's smo_sun_shadows property is 0 (a driven value: switching needs no shader recompile). EEVEE only."""
+    group = bpy.data.node_groups.get(name)
+    if group is not None:
+        return group
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    item = group.interface.new_socket(name="Light Toward", in_out="INPUT", socket_type="NodeSocketVector")
+    item.default_value = (0, 1, 0)
+    group.interface.new_socket(name="Shadow", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    b = _GroupBuilder(group)
+    nodes, links = group.nodes, group.links
+    inputs = nodes.new("NodeGroupInput")
+    inputs.location = (-900, 0)
+    outputs = nodes.new("NodeGroupOutput")
+    outputs.location = (900, 0)
+
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    diffuse.location = (-600, 300)
+    diffuse.inputs["Color"].default_value = (1, 1, 1, 1)
+    measured = nodes.new("ShaderNodeShaderToRGB")
+    measured.location = (-400, 300)
+    measured.label = "EEVEE's lit diffuse (the shadow sun)"
+    links.new(diffuse.outputs[0], measured.inputs[0])
+    grey = nodes.new("ShaderNodeRGBToBW")
+    grey.location = (-200, 300)
+    links.new(measured.outputs["Color"], grey.inputs[0])
+
+    to_world = nodes.new("ShaderNodeGroup")
+    to_world.node_tree = game_space(False, False, scene)
+    to_world.location = (-700, -100)
+    links.new(inputs.outputs["Light Toward"], to_world.inputs[0])
+    toward = nodes.new("ShaderNodeVectorMath")
+    toward.operation = "NORMALIZE"
+    toward.location = (-500, -100)
+    links.new(to_world.outputs[0], toward.inputs[0])
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    geometry.location = (-500, -300)
+    dot = nodes.new("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    dot.location = (-300, -150)
+    links.new(geometry.outputs["Normal"], dot.inputs[0])
+    links.new(toward.outputs[0], dot.inputs[1])
+    expected = b.math("MULTIPLY", dot.outputs["Value"], SHADOW_SUN_STRENGTH / math.pi, None, -100, -150)
+    expected.node.label = "Unshadowed: strength · N·L / π"
+    expected = b.math("MAXIMUM", expected, 1e-6, None, 100, -150)
+    ratio = b.math("DIVIDE", grey.outputs[0], expected, None, 300, 100)
+    ratio.node.use_clamp = True
+    ratio.node.label = "Shadow (1 = lit)"
+
+    enabled = nodes.new("ShaderNodeValue")
+    enabled.name = enabled.label = "Sun shadows on (scene smo_sun_shadows)"
+    enabled.location = (300, -200)
+    enabled.outputs[0].default_value = float(scene.get(SHADOWS_PROPERTY, 1.0)) if scene is not None else 1.0
+    if scene is not None:
+        curve = enabled.outputs[0].driver_add("default_value")
+        curve.driver.type = "AVERAGE"
+        variable = curve.driver.variables.new()
+        variable.type = "SINGLE_PROP"
+        variable.targets[0].id_type = "SCENE"
+        variable.targets[0].id = scene
+        variable.targets[0].data_path = f'["{SHADOWS_PROPERTY}"]'
+    # 1 − on · (1 − ratio)
+    shadow = b.math("SUBTRACT", 1.0, b.math("MULTIPLY", enabled.outputs[0], b.math("SUBTRACT", 1.0, ratio, None, 500, 0), None, 650, 0),
+                    None, 800, 0)
+    links.new(shadow, outputs.inputs["Shadow"])
     return group

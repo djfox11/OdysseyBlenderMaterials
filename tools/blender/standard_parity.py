@@ -89,6 +89,7 @@ notes = []
 inputs = graph.MeshInputs(standard=True, uv_maps=("UVMap", "UVMap.001"), color="Col",
                           tangent="smo_tangent" if mode == "gametangent" else "")
 applied = package.apply(materials_package, objects, inputs, unit, report=notes.append)
+package.set_sun_shadows(bpy.context.scene, False)  # the studio draws no sun shadows
 print("applied", applied, "slots;", "notes:", [n for n in notes if "program" not in n])
 
 bpy.context.preferences.system.anisotropic_filter = "FILTER_8"
