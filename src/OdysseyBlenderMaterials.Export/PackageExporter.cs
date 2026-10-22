@@ -252,7 +252,12 @@ public static class PackageExporter
         {
             string described = binding.MaterialSampler == null ? binding.Symbol : $"{binding.Symbol}({binding.MaterialSampler})";
             symbols[described] = binding.Symbol;
-            if (binding.MaterialSampler != null && binding.Texture != null && mesh.Owner.Model.FindTexture(binding.Texture) is { } entry)
+            if (binding.Texture != null && IsRuntimePlaceholder(binding.Texture))
+            {
+                // The game draws its ripple simulation into these; calm water reads 0 (the white dummy tilts every normal).
+                samplers[binding.Symbol] = new JsonObject { ["engine"] = "black" };
+            }
+            else if (binding.MaterialSampler != null && binding.Texture != null && mesh.Owner.Model.FindTexture(binding.Texture) is { } entry)
             {
                 string name = texture(entry);
                 var sampler = material.Samplers[binding.MaterialSampler].TexSampler;
@@ -365,6 +370,9 @@ public static class PackageExporter
         : clamp.Contains("Mirror", StringComparison.Ordinal) ? "mirror"
         : clamp.Contains("Clamp", StringComparison.Ordinal) ? "clamp"
         : "repeat";
+
+    /// <summary>Textures the game replaces at run time with its ripple simulation (RippleDummy_nrm, RippleDummy_disp).</summary>
+    private static bool IsRuntimePlaceholder(string texture) => texture.StartsWith("RippleDummy", StringComparison.Ordinal);
 
     /// <summary>
     /// What the studio binds for a sampler the material doesn't assign: the light cube for _m0 and any other cube, the
