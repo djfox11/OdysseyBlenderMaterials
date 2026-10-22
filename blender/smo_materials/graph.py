@@ -911,6 +911,22 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
 # Whether lit materials take the sun's shadow from EEVEE (groups.sun_shadow); False builds them without it.
 SUN_SHADOWS = True
 
+_dither_noted = [None]
+
+
+def blended_transmission_breaks():
+    """Whether EEVEE drops blended water and glass: Blender 4.x on the Vulkan backend draws nothing for some of
+    their large blended shaders (5.0 and later, and OpenGL, draw them), so they are dithered there instead."""
+    if bpy.app.version >= (5, 0, 0):
+        return False
+    try:
+        import gpu
+
+        return gpu.platform.backend_type_get() == "VULKAN"
+    except (ImportError, SystemError):  # no GPU context (background): the preference picks the backend
+        return getattr(bpy.context.preferences.system, "gpu_backend", "OPENGL") == "VULKAN"
+
+
 # Forward translucent blend modes (forward_xlu) as the builder draws them.
 FORWARD_BLEND = {"Opa": "opaque", "Blend": "blend", "Add": "add", "Mul": "multiply"}
 
@@ -1076,6 +1092,13 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         aov.aov_name = aov_name
         aov.location = (800, -200 - row * 120)
         links.new(node.outputs[labels[channel]], aov.inputs["Color" if aov_type == "COLOR" else "Value"])
+    if "Transmission" in node.outputs and hasattr(mat, "surface_render_method") and blended_transmission_breaks():
+        # Dithered keeps the scene behind showing through, but greys its tint.
+        mat.surface_render_method = "DITHERED"
+        if _dither_noted[0] != report:  # once per import (report is the import's own)
+            _dither_noted[0] = report
+            report(f"water and glass dithered, as Blender {bpy.app.version_string} on Vulkan draws nothing for some "
+                   "blended ones (Preferences > System > Backend: OpenGL, or Blender 5, for the game's tint)")
     return mat
 
 
