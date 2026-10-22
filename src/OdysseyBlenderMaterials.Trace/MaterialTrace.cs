@@ -58,6 +58,8 @@ public sealed partial class MaterialTrace
         var fragment = new SymbolicEvaluator(fragmentResolver);
         fragment.Run(GlslParser.ParseMain(fragmentStage.AnnotatedGlsl));
         notes.AddRange(fragment.Notes);
+        if (fragmentResolver.Undisplaced.Count > 0)
+            notes.Add("vertex displacement left out: " + string.Join(", ", fragmentResolver.Undisplaced) + " read on the undisplaced surface");
         if (fragmentResolver.PerVertex.Count > 0)
             notes.Add("per-vertex: " + string.Join(", ", fragmentResolver.PerVertex) + " are computed per vertex in the game, inlined here");
 
@@ -208,6 +210,9 @@ public sealed partial class MaterialTrace
         public IEnumerable<TextureBinding> UsedTextures => _textures.Values;
         public Dictionary<string, string> OpaqueVaryings { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>Varyings read on the undisplaced surface (the material's vertex displacement left out).</summary>
+        public List<string> Undisplaced { get; } = [];
+
         /// <summary>Varyings inlined from vertex expressions that the game evaluates per vertex (lighting, not geometry).</summary>
         public SortedSet<string> PerVertex { get; } = new(StringComparer.Ordinal);
 
@@ -231,6 +236,25 @@ public sealed partial class MaterialTrace
                 {
                     parts.Add(semantic);
                     continue;
+                }
+                // Vertex displacement (water) hides what a varying computes; an importer's mesh is the undisplaced
+                // surface, so recognise it there.
+                if (identifyVaryings && VaryingFingerprint.WithoutDisplacement(written) is { } flat)
+                {
+                    if (VaryingFingerprint.Identify(flat) is { } flatSemantic)
+                    {
+                        parts.Add(flatSemantic);
+                        Undisplaced.Add(key);
+                        continue;
+                    }
+                    if (ExprWalk.Size(flat) > inlineLimit && VaryingFingerprint.Substitute(flat) is var flatSubstituted
+                        && ExprWalk.Size(flatSubstituted) <= inlineLimit * 4)
+                    {
+                        parts.Add(flatSubstituted);
+                        Undisplaced.Add(key);
+                        continue;
+                    }
+                    written = flat;
                 }
                 if (identifyVaryings && ExprWalk.Size(written) > inlineLimit)
                 {

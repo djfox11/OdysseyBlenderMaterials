@@ -92,5 +92,33 @@ public static class ExprWalk
     /// <summary>Number of distinct nodes (shared nodes count once).</summary>
     public static int Size(Expr root) => PostOrder([root]).Count;
 
+    /// <summary>
+    /// <paramref name="root"/> with each node <paramref name="replace"/> returns a replacement for swapped out, its
+    /// ancestors rebuilt through <see cref="Ex"/> (so constants fold) and everything else shared with the original.
+    /// </summary>
+    public static Expr Replace(Expr root, Func<Expr, Expr?> replace)
+    {
+        var rebuilt = new Dictionary<Expr, Expr>(ReferenceEqualityComparer.Instance);
+        foreach (var node in PostOrder([root]))
+        {
+            if (replace(node) is { } replacement)
+            {
+                rebuilt[node] = replacement;
+                continue;
+            }
+            var kids = node.Children.Select(k => rebuilt[k]).ToList();
+            rebuilt[node] = kids.Select((k, i) => ReferenceEquals(k, node.Children[i])).All(same => same) ? node : node switch
+            {
+                Unary u => Ex.Unary(u.Op, kids[0]),
+                Binary b => Ex.Binary(b.Op, kids[0], kids[1]),
+                Select => Ex.Select(kids[0], kids[1], kids[2]),
+                Swizzle s => Ex.Swizzle(kids[0], s.Mask),
+                Call c => Ex.Call(c.Function, kids),
+                _ => node,
+            };
+        }
+        return rebuilt[root];
+    }
+
     public static IEnumerable<Leaf> Leaves(Expr root) => PostOrder([root]).OfType<Leaf>();
 }

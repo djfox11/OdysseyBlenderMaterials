@@ -30,6 +30,18 @@ public class MaterialGraphTests
     }
 
     [Fact]
+    public void SceneBehindBecomesTransmission()
+    {
+        // Water: own light + tint · the frame buffer's colour behind it.
+        var behind = Ex.Call("texture", [new Leaf("sampler:cFrameBufferTex"), new Leaf("screenUv")]);
+        var light = Ex.Binary("+", new Leaf("own"), Ex.Binary("*", new Leaf("tint"), Ex.Swizzle(behind, "xyz")));
+        var channels = MaterialGraph.Extract(Trace(("oLightBuf.xyz", light), ("oLightBuf.w", Ex.Num(1))));
+
+        Assert.Equal("own", ExprPrinter.Inline(channels.Values["lightBuf"]));
+        Assert.Equal("tint", ExprPrinter.Inline(channels.Values["transmission"]));
+    }
+
+    [Fact]
     public void LightBufferWinsOverColour()
     {
         var channels = MaterialGraph.Extract(Trace(

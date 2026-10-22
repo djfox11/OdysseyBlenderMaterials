@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using BfresLibrary;
 using OdysseyBlenderMaterials.Trace;
+using OdysseyParticleStudio.Rendering;
 using OdysseyParticleStudio.Smo;
 using OdysseyParticleStudio.Smo.Actors;
 using OdysseyParticleStudio.Smo.Graphics;
@@ -374,6 +375,8 @@ public static class PackageExporter
         "_m0" => "materialCube",
         "_m1" => "materialSphere",
         "cDirectionalLightColor" => "directionalLightColor",
+        // The engine's procedural noise (PerlinFbm and the like): Blender's noise texture stands in.
+        "cTextureProcTexture2D" or "cTextureProcTexture3D" => "noise",
         _ when isCube => "materialCube",
         _ => "white",
     };
@@ -499,6 +502,11 @@ public static class PackageExporter
             values[$"shape[{row}]"] = shape[(row * 4)..(row * 4 + 4)];
         for (int row = 0; row < 14; row++)
             values[$"StaticDepthShadow[{row}]"] = [0, 0, 0, 0];
+        // LightEnv (SystemData/ProjectGraphicsParam's ProjectParam, as the studio's deferred pass sets it): forward
+        // materials (water's GGX specular) read the minimum roughness and the specular scale.
+        values["LightEnv[0]"] = [1 / (DeferredShading.LightUnitScale * DeferredShading.LightUnitScale), DeferredShading.LineLightAntiArtifact,
+            DeferredShading.MinRoughnessGGX, DeferredShading.SphereLightDiffuseAdd];
+        values["LightEnv[1]"] = [DeferredShading.SpecularScale, 0, 0, 0];
         return values;
 
         static float[] Row(byte[] bytes, int row) => Enumerable.Range(0, 4).Select(i => BitConverter.ToSingle(bytes, row * 16 + i * 4)).ToArray();

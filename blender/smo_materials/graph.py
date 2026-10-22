@@ -74,11 +74,13 @@ CHANNELS = [
     ("metalness", "Metalness", "NodeSocketFloat"),
     ("lightBuf", "Light Buffer", "NodeSocketColor"),
     ("lightAlpha", "Light Alpha", "NodeSocketFloat"),
+    ("transmission", "Transmission", "NodeSocketColor"),
 ]
 DISCARD = ("discard", "Discard", "NodeSocketFloat")
 BAND_LABELS = {
     "baseColor": "Base colour", "normal": "Normal", "roughness": "Roughness", "metalness": "Metalness",
     "lightBuf": "Light buffer (image-based light, emission, forward light)", "lightAlpha": "Light alpha",
+    "transmission": "Transmission (how much of the scene behind shows through)",
     "discard": "Alpha test",
 }
 
@@ -606,6 +608,8 @@ class MaterialBuilder:
             return self.texture(image, args[0], "EXTEND", f"{symbol}: directional light colour")
         if engine == "black":
             return Val.of(0.0, 0.0, 0.0, 0.0)
+        if engine == "noise":
+            return self.noise(symbol, args[0])
         if engine == "white" or engine is not None:
             if engine != "white":
                 self.warn(f"engine sampler {symbol} ({engine}) not supported; white")
@@ -616,6 +620,24 @@ class MaterialBuilder:
             return Val.of(1.0, 1.0, 1.0, 1.0)
         wrap = sampler.get("wrap", ["repeat", "repeat"])
         return self.texture(self.image(texture["file"], texture["colorSpace"]), args[0], wrap, f"{symbol}: {sampler['texture']}")
+
+    # Blender's noise frequency for the engine's procedural textures (the game's own isn't in the data).
+    NOISE_SCALE = 4.0
+
+    def noise(self, symbol, coords):
+        """The engine's procedural noise texture (PerlinFbm and the like, generated at run time): Blender's fBm noise
+        at the same coordinates stands in."""
+        node = self.new("ShaderNodeTexNoise")
+        node.label = f"{symbol}: procedural noise (Blender's stands in)"
+        if coords.width >= 3:
+            node.noise_dimensions = "3D"
+            self.feed(node.inputs["Vector"], self.vector_part(coords))
+        else:
+            node.noise_dimensions = "2D"
+            self.feed(node.inputs["Vector"], self.combine([self.component(coords, 0), self.component(coords, 1), Val.of(0.0)]))
+        node.inputs["Scale"].default_value = self.NOISE_SCALE
+        fac = Val(1, node.outputs["Fac"])
+        return Val(4, self.combine([fac, fac, fac]).sock, w=fac)
 
     def category_light(self, kind):
         """The image files of the material's category light (cube or sphere) and a name for them. Stage lighting has
@@ -1005,6 +1027,23 @@ def build_material(name, package, program, material, base_dir, report, lighting_
     if light is not None:
         links.new(light, emission.inputs["Color"])
 
+    if "Transmission" in node.outputs:
+        # Water and glass: the scene behind shows through, scaled by the transmission (the game reads it from the frame
+        # buffer; without its refraction offset here).
+        through = nodes.new("ShaderNodeBsdfTransparent")
+        through.label = "Scene behind (transmission)"
+        through.location = (400, -800)
+        links.new(node.outputs["Transmission"], through.inputs["Color"])
+        both = nodes.new("ShaderNodeAddShader")
+        both.label = "Own light + scene behind"
+        both.location = (600, -700)
+        links.new(through.outputs[0], both.inputs[0])
+        links.new(shader, both.inputs[1])
+        shader = both.outputs[0]
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+        else:
+            mat.blend_method = "BLEND"
     if mode != "opaque" and light is not None:
         shader = _blend(mat, nodes, links, mode, shader, light, emission, node.outputs.get("Light Alpha"))
         # Translucent surfaces show the faces the game draws: back faces culled where display_face says "front"
@@ -1025,7 +1064,7 @@ def build_material(name, package, program, material, base_dir, report, lighting_
         links.new(transparent.outputs[0], mix.inputs[1])
         links.new(shader, mix.inputs[2])
         shader = mix.outputs[0]
-        if hasattr(mat, "surface_render_method") and mode == "opaque":
+        if hasattr(mat, "surface_render_method") and mode == "opaque" and "Transmission" not in node.outputs:
             mat.surface_render_method = "DITHERED"
     links.new(shader, out.inputs["Surface"])
 

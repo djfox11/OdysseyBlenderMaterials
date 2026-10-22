@@ -58,6 +58,16 @@ public static class MaterialGraph
             if (metalness != null)
                 values["metalness"] = metalness;
         }
+        // Forward translucent materials (water, glass) read the scene behind them from the frame buffer. Their light
+        // buffer is own light + transmission · behind: split it, so Blender's transparency can show the scene through.
+        if (values.TryGetValue("lightBuf", out var withScene) && Samples(withScene, FrameBuffer))
+        {
+            var dark = WithSample(withScene, FrameBuffer, 0);
+            values["lightBuf"] = dark;
+            values["transmission"] = Coefficient(withScene, FrameBuffer)
+                                     ?? Ex.Binary("-", WithSample(withScene, FrameBuffer, 1), dark);
+            notes.Add("the scene behind (cFrameBufferTex) shows through as transmission, without its refraction offset");
+        }
         if (outputs.TryGetValue("oWorldNrm.x", out var encoded))
         {
             if (OctahedralSource(encoded) is { } normal)
@@ -66,6 +76,57 @@ public static class MaterialGraph
                 notes.Add("normal: octahedral encoding not recognised in oWorldNrm");
         }
         return new Channels(values, trace.Discards.ToList(), notes);
+    }
+
+    private const string FrameBuffer = "sampler:cFrameBufferTex";
+
+    private static bool Samples(Expr root, string sampler) => ExprWalk.PostOrder([root]).Any(e => IsSample(e, sampler));
+
+    private static bool IsSample(Expr e, string sampler) =>
+        e is Call { Function: var f } call && f.StartsWith("texture", StringComparison.Ordinal)
+        && call.Args.Count > 0 && call.Args[0] is Leaf { Name: var name } && name == sampler;
+
+    /// <summary><paramref name="root"/> with every sample of <paramref name="sampler"/> read as a constant (all
+    /// components), folded through.</summary>
+    private static Expr WithSample(Expr root, string sampler, double value) =>
+        ExprWalk.Replace(root, e => IsSample(e, sampler) ? Ex.Num(value) : null);
+
+    /// <summary>
+    /// The coefficient of <paramref name="sampler"/>'s sample in <paramref name="e"/>, when e is linear in it (sums,
+    /// differences, products with one side free of it, and the light buffer's outer clamp); null otherwise.
+    /// </summary>
+    private static Expr? Coefficient(Expr e, string sampler)
+    {
+        if (!ExprWalk.PostOrder([e]).Any(n => IsSample(n, sampler)))
+            return Ex.Num(0);
+        switch (e)
+        {
+            case Call call when IsSample(call, sampler):
+                return Ex.Num(1);
+            case Swizzle s:
+                return Coefficient(s.Vector, sampler);
+            case Unary { Op: "-" } u:
+                return Coefficient(u.Operand, sampler) is { } inner ? Ex.Unary("-", inner) : null;
+            case Binary { Op: "+" or "-" } b:
+                return Coefficient(b.Left, sampler) is { } left && Coefficient(b.Right, sampler) is { } right
+                    ? Ex.Binary(b.Op, left, right)
+                    : null;
+            case Binary { Op: "*" } m:
+            {
+                bool inLeft = ExprWalk.PostOrder([m.Left]).Any(n => IsSample(n, sampler));
+                bool inRight = ExprWalk.PostOrder([m.Right]).Any(n => IsSample(n, sampler));
+                if (inLeft && inRight)
+                    return null;
+                return inLeft
+                    ? Coefficient(m.Left, sampler) is { } cl ? Ex.Binary("*", cl, m.Right) : null
+                    : Coefficient(m.Right, sampler) is { } cr ? Ex.Binary("*", m.Left, cr) : null;
+            }
+            // max(0, min(x, 2048)): the light buffer's clamp, linear inside its range.
+            case Call { Function: "max", Args: [Const { Value: 0 }, Call { Function: "min", Args: [var x, Const] }] }:
+                return Coefficient(x, sampler);
+            default:
+                return null;
+        }
     }
 
     /// <summary>

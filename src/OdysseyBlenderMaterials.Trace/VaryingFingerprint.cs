@@ -87,6 +87,26 @@ internal static partial class VaryingFingerprint
         }
     }
 
+    /// <summary>
+    /// <paramref name="written"/> with the material's vertex displacement turned off (its displacement scales zero): what
+    /// the varying computes on the undisplaced surface, as an importer's mesh is. Null when it has no displacement.
+    /// </summary>
+    public static Expr? WithoutDisplacement(Expr written)
+    {
+        bool found = false;
+        var flat = ExprWalk.Replace(written, e =>
+        {
+            if (e is not Leaf leaf || !DisplacementScale().IsMatch(leaf.Name))
+                return null;
+            found = true;
+            return Ex.Num(0);
+        });
+        return found ? flat : null;
+    }
+
+    [GeneratedRegex(@"^cMat\.displacement\d*_scale$")]
+    private static partial Regex DisplacementScale();
+
     private static bool DependsOnGeometry(Expr e) =>
         ExprWalk.Leaves(e).Any(l => l.Name is "aNormal" or "aPosition" or "aTangent0");
 
