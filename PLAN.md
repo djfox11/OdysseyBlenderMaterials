@@ -553,6 +553,10 @@ CloudStormB). The three Kuribo references are unchanged by the fixes.
 - No explicit-LOD sampling, so roughness mips are separate images.
 - No cubemap images, so environments become equirect.
 - No scene depth or framebuffer in material nodes, so `linear_depth` and refraction inputs are approximate.
+  EEVEE's screen-traced refraction missed about 55% of the time at grazing water angles, so ripple refraction was
+  dropped (2026-10-25).
+- Blender 4.5 on the Vulkan backend silently draws nothing for some large Blended materials (game-shader water).
+  OpenGL, and 5.0–5.2 on Vulkan, are fine. Materials with transmission are dithered on 4.x with Vulkan.
 - No 3D LUT node; the 8×8×8 colour correction is 8 nearest fetches blended in nodes.
 - Constants into an Image Texture's Vector socket are ignored (it falls back to the UV map), and Blender 5.2.0 (alpha)
   samples constant coordinates wrongly even through a node; fixed-texel lookups are evaluated in Python where possible.
@@ -563,3 +567,31 @@ CloudStormB). The three Kuribo references are unchanged by the fixes.
 - EEVEE Next has only Blended/Dithered transparency, so additive is Transparent + Emission.
 - SSAO, bloom and god rays are compositor approximations.
 - Bit-exact output is not a goal; the parity harness measures how close it gets.
+
+## 9. Road to Odyssey Toolkit 1.0 (2026-10-27)
+
+The Toolkit roadmap (0.43.0 Game Shaders beta, 0.4x hardening, 1.0 criteria) is kept as a shared doc. This section is
+the shader tool's side of it.
+
+**Release blockers (0.43.0):**
+- The Toolkit's tagged release workflow doesn't bundle `smo-materials.exe`, and CI can't build it. Suggested route: a
+  pinned exe and notices uploaded as a release asset, downloaded by the workflow and checked by SHA-256.
+- `THIRD_PARTY_NOTICES.md` still marks the Syroot licences as unconfirmed, and that file ships in the ZIP.
+
+**Phase 5 (animation) status:**
+
+| Piece | Status |
+| --- | --- |
+| Skeletal, bone visibility and states | the Toolkit's own importer |
+| TexSrt / Srt2D (`_fts`) on game shaders | done: keyed on `tex_mtx*[0..5]` inputs; the package's `parameters` carry each material's base SRT |
+| Shader-param colour (`_fcl`) | done: keyed on `const_color*` and their `W` |
+| Stage playback of default material animations | done (532 archives have one); not yet run through a real import from the panel |
+| Model animation after applying game shaders | done: the active clip is rebound to the game-shader materials |
+| Texture pattern (`_ftp`, 590 animations) | to do |
+| Integer shader parameters | skipped; check which materials use them |
+| Water flow phase (`flow0_param`) | needs research: engine-driven, stored as (1, 1, 1, 1); speed needs the executable's writer |
+
+**Shader additions before 1.0:** a game water material for Lake's and Seaside's open-sea stand-in plane, and English
+section labels for the 316 graphics presets (66 unused, debug or special).
+
+**After 1.0:** the game's ocean shader, refraction and shoreline foam if EEVEE improves, effects import.
