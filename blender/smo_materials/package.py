@@ -25,6 +25,8 @@ ARCHIVE_PROPERTY = "smo_archive"
 # The same on the mesh, and the game material's name on the mesh or its material, as the Odyssey Toolkit tags them.
 MESH_ARCHIVE_PROPERTY = "smo_source_archive"
 SOURCE_MATERIAL_PROPERTY = "smo_source_material_name"
+# The Toolkit's JSON of the game material's shader parameters, on its material (kept for material animations).
+PARAMETERS_PROPERTY = "smo_shader_parameters"
 
 ATTRIBUTE_TYPES = {1: "FLOAT", 2: "FLOAT2", 3: "FLOAT_VECTOR", 4: "FLOAT_COLOR"}
 
@@ -181,6 +183,14 @@ def apply(path, objects, inputs, unit=1.0, report=print, collection=None, sky_la
                 built[variant] = graph.build_material(title, package, program, material, base_dir, report, lighting, "actor",
                                                       inputs if variant[1] else uncoloured)
                 built[variant]["smo_source_name"] = source
+                built[variant][SOURCE_MATERIAL_PROPERTY] = source
+                # The game material's parameters, which material animations start from (a texture SRT's mode and
+                # values can't be read back from its matrix): the importer's record (the Odyssey Toolkit's), else
+                # the package's SRTs.
+                if PARAMETERS_PROPERTY in slot.material:
+                    built[variant][PARAMETERS_PROPERTY] = slot.material[PARAMETERS_PROPERTY]
+                elif material.get("parameters"):
+                    built[variant][PARAMETERS_PROPERTY] = json.dumps(material["parameters"], sort_keys=True)
             slot.material = built[variant]
             applied += 1
             if built[variant].get("smo_sun_shadow") and (not receivers or receivers[-1] is not obj):

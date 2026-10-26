@@ -153,6 +153,11 @@ colour. The importer's own meshes of the package's sky archive are hidden in fav
   The scene property `smo_sun_shadows` (1 or 0, `package.set_sun_shadows`) turns them on and off without
   recompiling shaders. The lamp's Angle sets how soft they are. Shadow texels follow the size of what receives them
   (about 1 mm for a character, 10 cm for a stage).
+- **Material animations:** each material's group node is named `SMO Game Shader`, and its inputs are the material's
+  `cMat` values as the program reads them (`tex_mtx0[4]`, `const_color0` and, when the alpha is read, `const_color0 W`),
+  so an importer can key them without recompiling the shader. Packages carry each material's SRT parameters
+  (`parameters`: nn::g3d type id, mode, scale, rotation, translation) for animations to start from; `apply()` stores
+  them on the material as `smo_shader_parameters` unless the replaced material already had them.
 - **Parity:** the studio draws no sun shadows, so `tools/blender/parity.py` and `standard_parity.py` compare with
   shadows off.
 

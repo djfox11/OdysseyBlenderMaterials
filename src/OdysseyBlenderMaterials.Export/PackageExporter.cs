@@ -295,7 +295,30 @@ public static class PackageExporter
             ["samplers"] = samplers,
             ["uniforms"] = uniforms,
             ["render"] = RenderInfos(material),
+            ["parameters"] = SrtParameters(material),
         };
+    }
+
+    /// <summary>
+    /// The material's SRT parameters as the Odyssey Toolkit records them (nn::g3d type id and values: mode, scale, rotation,
+    /// translation). Material animations start from these, as an SRT can't be read back from the matrix the shader gets.
+    /// </summary>
+    private static JsonObject SrtParameters(Material material)
+    {
+        var parameters = new JsonObject();
+        foreach (string name in material.ShaderParams.Keys)
+        {
+            var param = material.ShaderParams[name];
+            JsonArray? value = param.DataValue switch
+            {
+                TexSrt srt => [(int)srt.Mode, srt.Scaling.X, srt.Scaling.Y, srt.Rotation, srt.Translation.X, srt.Translation.Y],
+                Srt2D srt => [srt.Scaling.X, srt.Scaling.Y, srt.Rotation, srt.Translation.X, srt.Translation.Y],
+                _ => null,
+            };
+            if (value != null)
+                parameters[name] = new JsonObject { ["type_id"] = (int)param.Type, ["value"] = value };
+        }
+        return parameters;
     }
 
     // Render infos the Blender builder reads: how a translucent material blends (forward_xlu for cRenderType 3,

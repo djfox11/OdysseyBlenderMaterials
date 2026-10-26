@@ -908,6 +908,10 @@ def build_group(name, package, program, material, base_dir, report, lighting_emp
     return group, builder.parameters
 
 
+# The material's node running its program. Its inputs are named after the cMat values they hold (tex_mtx0[4],
+# const_color0 and, when the program reads its alpha, "const_color0 W"), so material animations can key them.
+GROUP_NODE = "SMO Game Shader"
+
 # Whether lit materials take the sun's shadow from EEVEE (groups.sun_shadow); False builds them without it.
 SUN_SHADOWS = True
 
@@ -970,8 +974,11 @@ def build_material(name, package, program, material, base_dir, report, lighting_
 
     node = nodes.new("ShaderNodeGroup")
     node.node_tree = group
+    node.name = GROUP_NODE  # its inputs are the material's cMat values: what material animations key
     node.location = (0, 0)
     node.width = 260
+    mat["smo_game_shader"] = True
+    mat["smo_source_archive"] = material.get("archive", "")
     out = nodes.new("ShaderNodeOutputMaterial")
     out.location = (800, 0)
     emission = nodes.new("ShaderNodeEmission")

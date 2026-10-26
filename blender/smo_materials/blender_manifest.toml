@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "smo_materials"
-version = "0.6.6"
+version = "0.6.7"
 name = "SMO Materials"
 tagline = "Rebuilds Super Mario Odyssey materials from their shaders"
 maintainer = "evanmcnicol"
