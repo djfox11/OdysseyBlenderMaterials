@@ -251,15 +251,18 @@ def lighting_empty(info, collection):
 
 SHADOW_LAMP = "smo_sun_shadow"
 SHADOW_RECEIVERS = "SMO Sun Shadow Receivers"
-SHADOW_TEXEL = 10.0  # game units (10 cm)
+# Sun shadow texels, in game units: about 1/2000 of what receives the shadow, so a single character gets fine shadows
+# and a whole stage coarse ones (finer than 10 cm overflows EEVEE's shadow pool on a stage).
+SHADOW_TEXEL_RANGE = (0.05, 10.0)
+SHADOW_TEXELS_ACROSS = 2000.0
 
 
 def sun_shadow_lamp(info, lighting, collection, receivers):
     """The lamp whose shadow game-shader materials take as the sun's (groups.sun_shadow): a strong sun along the
     game's, turning with the lighting empty, light-linked to receivers only (meshes whose materials take the sun's
     shadow), so other meshes don't see it and EEVEE spends no shadow pages on them. The scene's one lamp is shared
-    and gains the new receivers. Its Angle sets how soft the shadows are; shadow texels are kept to 10 game units
-    (10 cm) or coarser, as finer ones overflow EEVEE's shadow pool on a whole stage."""
+    and gains the new receivers. Its Angle sets how soft the shadows are; its shadow texels follow the size of all
+    its receivers (shadow_texel)."""
     scene = bpy.context.scene
     toward = info["lightToward"]
     rotation = Vector((0, 0, 1)).rotation_difference(Vector((toward[0], -toward[2], toward[1]))).to_euler()
@@ -272,8 +275,6 @@ def sun_shadow_lamp(info, lighting, collection, receivers):
         lamp[SHADOW_LAMP] = True
         lamp.hide_select = True  # turn it with the lighting empty
         collection.objects.link(lamp)
-    lamp.data.shadow_maximum_resolution = max(lamp.data.shadow_maximum_resolution,
-                                              SHADOW_TEXEL * float(scene.get(groups.UNIT_PROPERTY, 1.0)))
     lamp.parent = lighting
     lamp.matrix_parent_inverse = Matrix.Identity(4)
     lamp.rotation_euler = rotation
@@ -284,10 +285,23 @@ def sun_shadow_lamp(info, lighting, collection, receivers):
     for obj in receivers:
         if receiving.objects.get(obj.name) is None:
             receiving.objects.link(obj)
+    unit = float(scene.get(groups.UNIT_PROPERTY, 1.0))
+    lamp.data.shadow_maximum_resolution = shadow_texel(receiving.all_objects, unit)
     if groups.SHADOWS_PROPERTY not in scene:
         scene[groups.SHADOWS_PROPERTY] = 1.0
     set_sun_shadows(scene, bool(scene[groups.SHADOWS_PROPERTY]))
     return lamp
+
+
+def shadow_texel(objects, unit):
+    """The sun shadow's texel size (Blender units) for receivers spanning objects' world bounds."""
+    corners = [o.matrix_world @ Vector(c) for o in objects if o.type == "MESH" for c in o.bound_box]
+    if not corners:
+        return SHADOW_TEXEL_RANGE[1] * unit
+    extent = (Vector(tuple(max(c[i] for c in corners) for i in range(3)))
+              - Vector(tuple(min(c[i] for c in corners) for i in range(3)))).length / unit
+    low, high = SHADOW_TEXEL_RANGE
+    return min(high, max(low, extent / SHADOW_TEXELS_ACROSS)) * unit
 
 
 def set_sun_shadows(scene, enabled):
