@@ -151,7 +151,8 @@ colour. The importer's own meshes of the package's sky archive are hidden in fav
   surface lit only by `SMO Sun Shadow` (a strong sun along the game's, light-linked to the game-shader meshes) goes
   through Shader to RGB and is divided by its unshadowed value. The result feeds the deferred sun's Shadow input.
   The scene property `smo_sun_shadows` (1 or 0, `package.set_sun_shadows`) turns them on and off without
-  recompiling shaders. The lamp's Angle sets how soft they are. Shadow texels are kept to 10 cm or coarser.
+  recompiling shaders. The lamp's Angle sets how soft they are. Shadow texels follow the size of what receives them
+  (about 1 mm for a character, 10 cm for a stage).
 - **Parity:** the studio draws no sun shadows, so `tools/blender/parity.py` and `standard_parity.py` compare with
   shadows off.
 
