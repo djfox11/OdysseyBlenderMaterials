@@ -352,8 +352,9 @@ def _arrange(group):
 
 def setup(scene, package, base_dir, empty, camera, load_image, report):
     """Adds the stage group to the scene's compositor between Render Layers and the output (alpha kept), with the
-    passes it reads (Depth, Position, the smo_fog AOV). A compositor the user built is left alone: the group is added
-    unconnected and reported."""
+    passes it reads (Depth, Position, the smo_fog AOV). In a compositor the user built, the group goes straight after
+    Render Layers and feeds whatever the render's Image fed, so their nodes grade the tone-mapped image; when nothing
+    takes the Image, the group is added unconnected and reported."""
     info = package["lightingInfo"]
     environment = package["environment"]
     ensure_passes(scene)
@@ -364,12 +365,15 @@ def setup(scene, package, base_dir, empty, camera, load_image, report):
     tree = _scene_tree(scene)
     nodes, links = tree.nodes, tree.links
     existing = next((n for n in nodes if n.type == "GROUP" and n.node_tree and n.node_tree.name.startswith("SMO Stage")), None)
-    if existing is not None:  # a later import with other lighting: the newest stage wins
+    if existing is not None and existing.outputs["Image"].is_linked:  # a later import: the newest stage wins
         existing.node_tree = group
         return
+    if existing is not None:  # left unconnected by an older version: placed again below
+        nodes.remove(existing)
     layers = next((n for n in nodes if n.type == "R_LAYERS"), None) or nodes.new("CompositorNodeRLayers")
     output = _output_socket(tree)
     user_built = any(n.type not in ("R_LAYERS", "COMPOSITE", "GROUP_OUTPUT", "VIEWER", "REROUTE") for n in nodes)
+    image_targets = [link.to_socket for link in layers.outputs["Image"].links]
     stage = nodes.new("CompositorNodeGroup")
     stage.node_tree = group
     stage.label = "SMO stage fog and display"
@@ -379,8 +383,13 @@ def setup(scene, package, base_dir, empty, camera, load_image, report):
     links.new(layers.outputs[FOG_AOV], stage.inputs["Fog"])
     links.new(layers.outputs["Image"], stage.inputs["Image"])
     if user_built:
-        report("The scene's compositor already has nodes: added 'SMO stage fog and display' unconnected; connect its "
-               "output to your composite to see the stage's fog and tone mapping")
+        if not image_targets:
+            report("The scene's compositor doesn't use the render's Image: added 'SMO stage fog and display' "
+                   "unconnected; connect its output to your composite to see the stage's fog and tone mapping")
+            return
+        for target in image_targets:
+            links.new(stage.outputs["Image"], target)
+        report("The scene's compositor already has nodes: put 'SMO stage fog and display' ahead of them")
         return
     links.new(stage.outputs["Image"], output)
     for viewer in (n for n in nodes if n.type == "VIEWER"):
