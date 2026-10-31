@@ -265,6 +265,7 @@ SHADOW_RECEIVERS = "SMO Sun Shadow Receivers"
 # and a whole stage coarse ones (finer than 10 cm overflows EEVEE's shadow pool on a stage).
 SHADOW_TEXEL_RANGE = (0.05, 10.0)
 SHADOW_TEXELS_ACROSS = 2000.0
+SHADOW_STRENGTH_PROPERTY = "smo_sun_shadow_strength"
 
 
 def sun_shadow_lamp(info, lighting, collection, receivers):
@@ -314,10 +315,13 @@ def shadow_texel(objects, unit):
     return min(high, max(low, extent / SHADOW_TEXELS_ACROSS)) * unit
 
 
-def set_sun_shadows(scene, enabled):
+def set_sun_shadows(scene, enabled, strength=None):
     """Turns the game-shader materials' sun shadows on or off (the scene property their shadow groups read, and the
-    lamp they measure)."""
-    scene[groups.SHADOWS_PROPERTY] = 1.0 if enabled else 0.0
+    lamp they measure). While on, the property is the shadows' strength: 1 is as dark as EEVEE measures them, lower
+    lifts them toward lit (a driven value, so no shader recompiles). strength, when given, is kept on the scene."""
+    if strength is not None:
+        scene[SHADOW_STRENGTH_PROPERTY] = min(1.0, max(0.0, float(strength)))
+    scene[groups.SHADOWS_PROPERTY] = float(scene.get(SHADOW_STRENGTH_PROPERTY, 1.0)) if enabled else 0.0
     for obj in scene.objects:
         if obj.get(SHADOW_LAMP):
             obj.hide_render = obj.hide_viewport = not enabled
