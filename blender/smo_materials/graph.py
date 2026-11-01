@@ -937,11 +937,14 @@ FORWARD_BLEND = {"Opa": "opaque", "Blend": "blend", "Add": "add", "Mul": "multip
 
 def blend_mode(material):
     """How a material's light buffer reaches the scene, from its render infos: "opaque", "blend" (by its alpha), "add"
-    (scaled by its alpha) or "multiply"; and whether the deferred sun lights it. cRenderType 0 is drawn deferred (lit);
-    3, and cloud layers, forward with forward_xlu (unlit, after the deferred pass); 1 is a decal blended into the
-    G-buffer and light buffer with deferred_xlu (lit when it blends the base colour: Bc...). LbufAdd and LbufMul add
-    light (god rays and light patches are light on black); BcMul and FootPrint darken. Packages without render infos
-    blend every translucent material by alpha, as the studio draws them."""
+    (scaled by its alpha), "multiply", or "brighten"/"brighten2"; and whether the deferred sun lights it. cRenderType
+    0 is drawn deferred (lit); 3, and cloud layers, forward with forward_xlu (unlit, after the deferred pass); 1 is a
+    decal blended into the G-buffer and light buffer with deferred_xlu (lit when it blends the base colour: Bc...).
+    LbufAdd adds light (god rays are light on black). LbufMul and LbufMul2 scale the light already there by
+    1 + light (2 × light for Mul2), so a stage's light pools brighten the floor in its own colour: half of a pool
+    texture is black, which a plain product would turn the floor to (inferred from the game's look; the engine's blend
+    state isn't in the shaders). BcMul and FootPrint darken. Packages without render infos blend every translucent
+    material by alpha, as the studio draws them."""
     render = material.get("render", {})
     render_type = material.get("options", {}).get("cRenderType", "0")
     if material.get("shaderArchive") == "alRenderCloudLayer" or render_type == "3":
@@ -950,7 +953,9 @@ def blend_mode(material):
         return FORWARD_BLEND.get(render.get("forward_xlu", "Blend"), "blend"), False
     if render_type == "1":
         mode = render.get("deferred_xlu", "BcNrmLbuf")
-        if "Add" in mode or mode.startswith("LbufMul"):
+        if mode.startswith("LbufMul"):
+            return ("brighten2" if mode == "LbufMul2" else "brighten"), False
+        if "Add" in mode:
             return "add", mode.startswith("Bc")
         if mode in ("BcMul", "FootPrint"):
             return "multiply", False
@@ -1110,9 +1115,10 @@ def build_material(name, package, program, material, base_dir, report, lighting_
 
 
 def _blend(mat, nodes, links, mode, shader, light, emission, alpha):
-    """The shader for a blended material (blend_mode): over the scene by alpha, added to it scaled by alpha, or
-    multiplying it (by the light buffer, faded to white by alpha). Blender's blended transparency gives the game's
-    blend equations: a transparent BSDF passes what is behind."""
+    """The shader for a blended material (blend_mode): over the scene by alpha, added to it scaled by alpha,
+    multiplying it (by the light buffer, faded to white by alpha), or brightening it (by 1 + light × alpha, twice the
+    light for brighten2). Blender's blended transparency gives the game's blend equations: a transparent BSDF passes
+    what is behind, times its colour (above 1 too)."""
     if alpha is not None:
         clamp = nodes.new("ShaderNodeClamp")
         clamp.label = "Light alpha"
@@ -1140,6 +1146,25 @@ def _blend(mat, nodes, links, mode, shader, light, emission, alpha):
         links.new(clear.outputs[0], add.inputs[0])
         links.new(shader, add.inputs[1])
         shader = add.outputs[0]
+    elif mode in ("brighten", "brighten2"):  # what is behind times 1 + k · light · alpha
+        weight = nodes.new("ShaderNodeMath")
+        weight.operation = "MULTIPLY"
+        weight.label = "Light alpha × 2 (LbufMul2)" if mode == "brighten2" else "Light alpha"
+        weight.location = (200, -650)
+        weight.inputs[1].default_value = 2.0 if mode == "brighten2" else 1.0
+        if alpha is not None:
+            links.new(alpha, weight.inputs[0])
+        else:
+            weight.inputs[0].default_value = 1.0
+        tint = nodes.new("ShaderNodeVectorMath")
+        tint.operation = "MULTIPLY_ADD"
+        tint.label = "Brighten by light"
+        tint.location = (400, -650)
+        links.new(light, tint.inputs[0])
+        links.new(weight.outputs[0], tint.inputs[1])
+        tint.inputs[2].default_value = (1.0, 1.0, 1.0)
+        links.new(tint.outputs[0], clear.inputs["Color"])
+        shader = clear.outputs[0]
     else:  # multiply: what is behind times mix(1, light, alpha)
         offset = nodes.new("ShaderNodeVectorMath")
         offset.operation = "SUBTRACT"
