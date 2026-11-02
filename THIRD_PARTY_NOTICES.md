@@ -14,7 +14,8 @@ Super Mario Odyssey is included: packages are built from the user's own romfs du
 | [OpenTK](https://github.com/opentk/opentk) 3 (the build Cafe Shader Studio ships) | OpenGL (the lighting bake) | MIT | (c) Stefanos Apostolopoulos for the Open Toolkit library |
 | [BCnEncoder.Net](https://github.com/Nominom/BCnEncoder.NET) 2.1.0 | decoding BC textures | MIT or Unlicense | (c) 2020 Nominom |
 | [Newtonsoft.Json](https://github.com/JamesNK/Newtonsoft.Json) | (a dependency of the KillzXGaming libraries) | MIT | (c) 2007 James Newton-King |
-| Syroot.BinaryData, Syroot.Maths, Syroot.NintenTools.NSW.Bntx (with EffectLibrary) | binary reading, BNTX textures | MIT (upstream Syroot projects; **no licence text ships with these DLLs: confirm before release**) | (c) Syroot |
+| [Syroot.BinaryData](https://gitlab.com/Syroot/BinaryData) 2.0.1, [Syroot.Maths](https://gitlab.com/Syroot/Maths) 1.5.3 (with EffectLibrary) | binary reading | MIT (as each DLL and its NuGet package state) | (c) Syroot |
+| Syroot.NintenTools.NSW.Bntx 1.0.0 (in EffectLibrary's `LIb` folder) | BNTX textures | distributed with EffectLibrary under its MIT licence; **the DLL names no author or licence of its own: confirm with EffectLibrary's author** | (unstated) |
 | .NET runtime and libraries (self-contained), System.Drawing.Common, Microsoft.Win32.SystemEvents | the runtime | MIT | (c) .NET Foundation and Contributors |
 | Odyssey Particle Studio libraries (Formats, Models, Sim, Smo, Vfx, Rendering) | reading the game, the studio's renderer | MIT | (c) 2026 evanmcnicol |
 | OdysseyBlenderMaterials (Trace, Export, the tool) | tracing the shaders, the packages | MIT | (c) 2026 evanmcnicol |
