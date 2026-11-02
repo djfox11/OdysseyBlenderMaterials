@@ -413,7 +413,10 @@ class MaterialBuilder:
         node.space = "TANGENT"
         node.uv_map = self.inputs.uv_maps[0]
         node.label = "MikkTSpace " + ("tangent" if base == "Tw" else "bitangent")
-        node.inputs["Color"].default_value = (1.0, 0.5, 0.5, 1.0) if base == "Tw" else (0.5, 1.0, 0.5, 1.0)
+        # The bitangent node's colour has a trace of normal (z 0.001, about 0.06°): on faces whose UVs collapse to a
+        # line, MikkTSpace can give a tangent along the normal, their cross product is zero, and the node's
+        # normalisation of it is NaN on the GPU, which the program's clamp turns into white (FrailBox's top rim).
+        node.inputs["Color"].default_value = (1.0, 0.5, 0.5, 1.0) if base == "Tw" else (0.5, 1.0, 0.5005, 1.0)
         # As Blender gives them: measured against the game's own tangents, MikkTSpace on Blender's (v-flipped) UVs
         # matches (Kuribo: mean |Δ| 1.234 vs 1.232 with the game's tangents; with the bitangent negated, 4.6).
         return self.space(Val(3, node.outputs["Normal"]), to_game=True, point=False)
