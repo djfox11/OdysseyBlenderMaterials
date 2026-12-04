@@ -1,12 +1,10 @@
 # Odyssey Blender Materials
 
-A Blender (EEVEE) extension that rebuilds **Super Mario Odyssey actor materials** as node graphs, from each material's own
-`alRenderMaterial` shader options, and lights them with the game's light maps and presets. See [PLAN.md](PLAN.md).
+This is my Blender extension for rebuilding Super Mario Odyssey's materials in EEVEE. It turns the game's `alRenderMaterial` shader programs into Blender nodes and can bring in the lighting from a specific stage area.
 
-Work in progress: actors with the studio's stage lighting (light maps, deferred sun, fog, tone mapping and colour
-correction) render in EEVEE within about 1–1.5/255 of Odyssey Particle Studio for the tested stages.
+It's still a work in progress. In the stages I've tested, the EEVEE renders come within about 1–1.5/255 of Odyssey Particle Studio, including the light maps, sun, fog, tone mapping and colour correction. You'll need your own romfs dump to try it.
 
-No game data is included. Point the tools at your own romfs dump.
+The [plan and development notes](PLAN.md) go into how it works.
 
 ## Requirements
 
@@ -15,60 +13,17 @@ No game data is included. Point the tools at your own romfs dump.
   with `-p:OpsDir=<path>`).
 - Blender 4.5 LTS or later (tested on 4.5.5, 5.0, 5.1 and 5.2).
 
-## Tools
-
-```powershell
-dotnet run --project tools/MaterialSurvey -c Release -- "D:\Dumps\Super Mario Odyssey\romfs" out/material-survey.md
-```
-
-`MaterialSurvey` counts which alRenderMaterial option values and sampler assigns every ObjectData material uses, and checks
-that each shape resolves to a program. It also writes `option-pairs.tsv`: programs whose options differ in exactly one
-option, for diffing.
-
-```powershell
-dotnet run --project tools/ShaderTrace -c Release -- <romfs> Kuribo BodyMT [--vertex]
-dotnet run --project tools/ShaderTrace -c Release -- <romfs> --all out/traces
-```
-
-`ShaderTrace` prints a material's program as expressions over named inputs: textures with their material sampler and
-texture name, `cMat` uniforms with the material's values, and geometry (`Nw` world normal, `Pv` view position, …). It
-rewrites the translator's scalar code into vector idioms (`normalize`, `dot`, `mulDir(view, …)`) and checks numerically that
-the rewrite computes the same values; `--raw` prints the literal trace instead. `--all` traces every program ObjectData
-uses into one file each, plus `index.tsv`.
-
-```powershell
-# 6 shards in parallel (PowerShell: start each with Start-Process, or run them one after another)
-dotnet run --project tools/ModelSweep -c Release -- <romfs> out/sweep --shard 0/6
-python tools/sweep_report.py out/sweep
-blender -b --factory-startup --python tools/blender/sweep.py -- <abs>/out/sweep <abs stage package dir> 0/8
-python tools/sweep_report.py out/sweep
-```
-
-The model sweep runs every ObjectData archive (actors and stage map parts) through the export path without writing
-packages: load, default pose, program lookup and trace, every texture decoded. Its Blender half builds each program's
-material once, with a stage package's lighting, and times its EEVEE compile. `out/sweep/report.md` lists what failed,
-inputs the graphs read without a value, builder warnings, light categories, wrap modes and compile times per world.
-
-```powershell
-dotnet test
-```
-
 ## Exporting an actor and importing it in Blender
 
 ```powershell
 dotnet run --project tools/BlenderExport -c Release -- <romfs> Kuribo out/packages/Kuribo [--lighting css|<Stage>[/<area>|/scenario<n>]|preset:<name>] [--action <name>] [--frame <n>] [--camera studio.json] [--no-meshes]
 ```
 
-writes `package.json`, `mesh.bin`, textures and lighting images. Install `blender/smo_materials` as an extension
-(zip the folder, or symlink it into Blender's extensions directory), then use **File › Import › SMO Package** on
-`package.json`. Each material is rebuilt from the game's shader program; the scene's camera is the package's (the
-studio's default framing, or the one in `--camera`).
+The exporter writes `package.json`, `mesh.bin`, textures and lighting images. Zip `blender/smo_materials` and install it as a Blender extension, or symlink the folder into Blender's extensions directory. Then use **File > Import > SMO Package** and open `package.json`. Blender rebuilds the materials and uses the camera from the package. Pass `--camera studio.json` to match a specific Studio capture.
 
-`--lighting` takes the same values as the studio's: `css` (default) is Cafe Shader Studio's light cube, shown as the raw
-light buffer; a stage area (e.g. `CapWorldHomeStage/0`) bakes that area's light maps, sun, fog and tone mapping with
-the studio's renderer (a hidden OpenGL window), and adds the area's sky. Render with EEVEE and the **Standard** view
-transform: the game's tone mapping is done for you. Set Preferences › Viewport › Anisotropic Filtering to 8× (as the
-studio samples); at Blender's default 2× the sky's horizon looks slightly off.
+By default, `--lighting css` uses Cafe Shader Studio's light cube and shows the raw light buffer. Try `--lighting CapWorldHomeStage/0` to use the first graphics area in Cap Kingdom. The exporter opens a hidden OpenGL window to bake the area's light maps and adds its sun, fog, tone mapping and sky.
+
+Use EEVEE with the **Standard** view transform. The import already applies the game's tone mapping. Set **Preferences > Viewport > Anisotropic Filtering** to **8x** to match the Studio. The sky horizon can look slightly off at Blender's default 2x.
 
 The stage's fog and tone mapping (exposure, tone curve, colour correction) run once per frame in the **compositor**, as
 the game applies them to the whole frame: the import adds an *SMO Stage* group between Render Layers and the output
@@ -182,3 +137,41 @@ blender -b --factory-startup --python tools/blender/parity.py -- <abs>/package.j
 `comparison.png` (studio | Blender | difference × 8); with a sky, also its comparison over the background
 (`sky_comparison.png`, which needs the studio's `--no-grid`). Pass absolute paths: Blender resolves relative ones against its
 own directory.
+
+## Tools
+
+```powershell
+dotnet run --project tools/MaterialSurvey -c Release -- "D:\Dumps\Super Mario Odyssey\romfs" out/material-survey.md
+```
+
+`MaterialSurvey` counts which alRenderMaterial option values and sampler assigns every ObjectData material uses, and checks
+that each shape resolves to a program. It also writes `option-pairs.tsv`: programs whose options differ in exactly one
+option, for diffing.
+
+```powershell
+dotnet run --project tools/ShaderTrace -c Release -- <romfs> Kuribo BodyMT [--vertex]
+dotnet run --project tools/ShaderTrace -c Release -- <romfs> --all out/traces
+```
+
+`ShaderTrace` prints a material's program as expressions over named inputs: textures with their material sampler and
+texture name, `cMat` uniforms with the material's values, and geometry (`Nw` world normal, `Pv` view position, …). It
+rewrites the translator's scalar code into vector idioms (`normalize`, `dot`, `mulDir(view, …)`) and checks numerically that
+the rewrite computes the same values; `--raw` prints the literal trace instead. `--all` traces every program ObjectData
+uses into one file each, plus `index.tsv`.
+
+```powershell
+# 6 shards in parallel (PowerShell: start each with Start-Process, or run them one after another)
+dotnet run --project tools/ModelSweep -c Release -- <romfs> out/sweep --shard 0/6
+python tools/sweep_report.py out/sweep
+blender -b --factory-startup --python tools/blender/sweep.py -- <abs>/out/sweep <abs stage package dir> 0/8
+python tools/sweep_report.py out/sweep
+```
+
+The model sweep runs every ObjectData archive (actors and stage map parts) through the export path without writing
+packages: load, default pose, program lookup and trace, every texture decoded. Its Blender half builds each program's
+material once, with a stage package's lighting, and times its EEVEE compile. `out/sweep/report.md` lists what failed,
+inputs the graphs read without a value, builder warnings, light categories, wrap modes and compile times per world.
+
+```powershell
+dotnet test
+```

@@ -1,9 +1,8 @@
 # Third-party notices
 
-`smo-materials.exe` (tools/SmoMaterials, published self-contained) bundles the components below. Each is under the MIT
-License (BCnEncoder.Net: MIT or Unlicense), whose text follows; ship this file with the exe. The exe's own code is MIT
-too (LICENSE). The Blender extension (`blender/smo_materials`, GPL-2.0-or-later) bundles none of them. Nothing from
-Super Mario Odyssey is included: packages are built from the user's own romfs dump.
+Keep this file with `smo-materials.exe` when you distribute it. The self-contained build from `tools/SmoMaterials` includes the components below. They use the MIT License, with BCnEncoder.Net available under MIT or the Unlicense. The licence text follows the table.
+
+The tool's own code uses the MIT License (see `LICENSE`). The Blender extension at `blender/smo_materials` uses GPL-2.0-or-later and is distributed separately from these components. The exporter builds packages from your own Super Mario Odyssey romfs dump.
 
 | Component | Used for | Licence | Copyright |
 |---|---|---|---|

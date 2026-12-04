@@ -1,11 +1,8 @@
 # Odyssey Blender Materials — Plan
 
-Goal: a Blender extension that rebuilds Super Mario Odyssey actor materials as node graphs that work the way the game's
-shaders do, lit the way the game lights them. Not textures plugged into a Principled BSDF.
+I started this project to see how closely I could get Super Mario Odyssey's materials and lighting to match in Blender. The idea is to rebuild the game's shader maths as editable EEVEE nodes, then compare the renders against Odyssey Particle Studio.
 
-This repo builds on [OdysseyParticleStudio](https://github.com/djfox11/OdysseyParticleStudio) (checked out next to it). That project already reads
-BFRES, BNTX, BFSHA and the game's lighting data, translates SMO's shaders, and renders actors with them. Its renders are the
-reference the Blender output is compared against.
+Keep [OdysseyParticleStudio](https://github.com/djfox11/OdysseyParticleStudio) checked out next to this repo. It already reads BFRES, BNTX, BFSHA and the game's lighting data, and can render actors with the translated shaders. I use those renders as the reference throughout these notes.
 
 ## 1. Decisions (2026-10-19)
 
@@ -14,7 +11,7 @@ reference the Blender output is compared against.
 - **EEVEE only.** It's closer to SMO's renderer: Shader to RGB, screen-space effects, a raster pipeline. No Cycles mode.
 - **Actors only** for now. No stages, no particles.
 
-## 2. Why a real graph is possible
+## 2. How the shader options turn into nodes
 
 `alRenderMaterial` (224 static options, 18,046 programs) is a material graph stored as shader options. Kuribo's `BodyMT`:
 
@@ -179,7 +176,7 @@ the game's exact maths for every option combination, the blend equations include
   channel so it stays readable.
 - Option decoding is still worth doing for labels and editable parameters, but correctness no longer depends on it.
 
-## 6. Vertical slice: Kuribo (2026-10-20)
+## 6. Getting Kuribo to render in Blender (2026-10-20)
 
 Export → generated node trees → EEVEE render → per-pixel comparison with the studio, for one actor with Cafe Shader
 Studio lighting (`--lighting css`: CSS's cube, black sphere map, no deferred pass, light buffer shown clamped + sRGB).
@@ -209,7 +206,7 @@ Studio lighting (`--lighting css`: CSS's cube, black sphere map, no deferred pas
 **Result (Blender 4.5.5):** mean |Δ| **1.11/255**, median 1, p95 5, p99 12; **85.5 % of pixels within 2/255, 97.6 %
 within 8/255**. Blender 5.2 runs the same extension unchanged: mean 1.24, 97.3 % within 8.
 
-**Found on the way:**
+**What came up while matching the renders**
 - **Per-vertex normalisation is its own input.** A vertex shader that normalises before interpolation differs from
   `normalize()` of the interpolated value. The fingerprinter now names these `Nw_n` etc., and the exporter writes them
   as attributes.
@@ -568,7 +565,7 @@ CloudStormB). The three Kuribo references are unchanged by the fixes.
 - SSAO, bloom and god rays are compositor approximations.
 - Bit-exact output is not a goal; the parity harness measures how close it gets.
 
-## 9. Road to Odyssey Toolkit 1.0 (2026-10-27)
+## 9. What's left for Odyssey Toolkit 1.0 (2026-10-27)
 
 The Toolkit roadmap (0.43.0 Game Shaders beta, 0.4x hardening, 1.0 criteria) is kept as a shared doc. This section is
 the shader tool's side of it.
