@@ -11,7 +11,7 @@ No game data is included. Point the tools at your own romfs dump.
 ## Requirements
 
 - The .NET 10 SDK on Windows.
-- [OdysseyParticleStudio](../OdysseyParticleStudio) checked out next to this repo, with its submodules (override the location
+- [OdysseyParticleStudio](https://github.com/djfox11/OdysseyParticleStudio) cloned next to this repo with `git clone --recursive` (override the location
   with `-p:OpsDir=<path>`).
 - Blender 4.5 LTS or later (tested on 4.5.5, 5.0, 5.1 and 5.2).
 

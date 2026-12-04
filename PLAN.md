@@ -3,7 +3,7 @@
 Goal: a Blender extension that rebuilds Super Mario Odyssey actor materials as node graphs that work the way the game's
 shaders do, lit the way the game lights them. Not textures plugged into a Principled BSDF.
 
-This repo builds on [OdysseyParticleStudio](../OdysseyParticleStudio) (checked out next to it). That project already reads
+This repo builds on [OdysseyParticleStudio](https://github.com/djfox11/OdysseyParticleStudio) (checked out next to it). That project already reads
 BFRES, BNTX, BFSHA and the game's lighting data, translates SMO's shaders, and renders actors with them. Its renders are the
 reference the Blender output is compared against.
 
